@@ -30,8 +30,10 @@ class JobTestCase(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.folder = Path(folder.name)
         cache = patch("job_cache.CACHE_DIR", self.folder / "cache")
-        cache.start()
-        self.addCleanup(cache.stop)
+        audio = patch("subtitle_pipeline.decode_audio")
+        for patcher in (cache, audio):
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def pipeline(self, progress_hook, **config):
         config = SubtitleJobConfig(
@@ -41,6 +43,7 @@ class JobTestCase(unittest.TestCase):
                 patch("subtitle_pipeline.OpenAI"), patch("subtitle_pipeline.load_env_file"):
             pipeline = SubtitlePipeline(config, progress_hook=progress_hook)
         pipeline.whisper_model = MagicMock()
+        pipeline.whisper_model.detect_language.return_value = ("en", 1.0, [])
         return pipeline
 
     def whisper_result(self, duration):

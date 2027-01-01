@@ -9,7 +9,7 @@ from pathlib import Path
 
 CACHE_DIR = Path(tempfile.gettempdir()) / "video_translate_tool_cache"
 MAX_AGE_SECONDS = 30 * 24 * 3600
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2  # raise when transcription or sentence building changes
 SAMPLE_BYTES = 1024 * 1024
 
 

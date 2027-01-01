@@ -1,17 +1,21 @@
 import base64
 import html
-import json
 import math
 import os
 import re
-import subprocess
 import tempfile
 import time
 from pathlib import Path
 
 import streamlit as st
 
-from subtitle_pipeline import DEFAULT_FONT_NAME, FONT_PRESETS, LANGUAGE_CONFIG, STYLE_PRESETS, SubtitleJobConfig, SubtitleStyle, hex_to_ass_colour, run_subtitle_job
+from segmentation import guess_language
+from srt_file import format_srt, is_bilingual, parse_srt, read_subtitle_text
+from subtitle_pipeline import (
+    ASS_CANVAS_HEIGHT, DEFAULT_FONT_NAME, FONT_PRESETS, LANGUAGE_CONFIG, SMALL_SOURCE_SCALE, STYLE_PRESETS,
+    SubtitleJobConfig, SubtitleStyle, font_em_ratio, hex_to_ass_colour, probe_video, run_subtitle_job,
+)
+from subtitle_table import apply_changes, cues_from_rows, rows_from_cues
 from ui_i18n import translate, translate_detail
 
 ASSETS_DIR = Path(__file__).resolve().parent / "assets"
@@ -43,6 +47,7 @@ DEFAULT_STATE = {
     "ui_bold": False,
     "ui_text_color": "#FFFFFF",
     "ui_outline_color": "#000000",
+    "ui_source_size": "smaller",
     "job_logs": [],
     "job_result": None,
     "job_progress": 0.0,
@@ -51,6 +56,7 @@ DEFAULT_STATE = {
     "job_progress_mode": "full",
     "job_elapsed": None,
     "reburn": None,
+    "subtitle_table": None,
     "detected_orientation": None,
     "_last_vid_key": "",
     "_target_chosen": False,
@@ -60,7 +66,7 @@ DEFAULT_STATE = {
 TRANSLATED_CHOICE_STATE_KEYS = (
     "job_mode", "input_source", "source_language", "target_language",
     "subtitle_mode", "render_mode", "ui_style_preset", "ui_font_preset",
-    "ui_orientation", "ui_effect",
+    "ui_orientation", "ui_effect", "ui_source_size",
 )
 
 JOB_MODES = {"full": "Translate video", "burn_only": "Burn existing SRT"}
@@ -68,6 +74,7 @@ INPUT_SOURCES = {"local_path": "Local path", "upload": "Upload"}
 SUBTITLE_MODES = {"single": "Single", "bilingual": "Bilingual"}
 RENDER_MODES = {"burned": "Burned", "soft": "Soft"}
 EFFECTS = {"outline": "Outline", "shadow": "Shadow", "box": "Box"}
+SOURCE_SIZES = {"smaller": "Smaller", "same": "Same size"}
 ORIENTATIONS = {"landscape": "Landscape 16:9", "portrait": "Portrait 9:16"}
 
 # (label, label when this step fails, start %, end %, relative width). The
@@ -82,18 +89,8 @@ CHAPTERS = {
                   ("Render video", "Rendering failed", 60, 100, 88)),
 }
 
-# FFmpeg converts SRT to ASS on a 288-unit-high canvas, and libass scales fonts
-# by their Windows ascent + descent, so the visible em size is smaller than
-# FontSize by this per-font ratio. Both are needed for a faithful preview.
-ASS_CANVAS_HEIGHT = 288
-DEFAULT_EM_RATIO = 0.691  # Noto Sans CJK
-CJK_FALLBACK_EM_RATIO = 0.758  # Microsoft YaHei, used when a Latin font lacks CJK glyphs
-FONT_EM_RATIOS = {
-    "Microsoft YaHei": 0.758, "Microsoft JhengHei": 0.752, "SimHei": 1.0,
-    "Arial": 0.895, "Segoe UI": 0.752,
-}
-LATIN_ONLY_FONTS = {"Arial", "Segoe UI"}
 MAX_BOTTOM_MARGIN = 240  # larger values push subtitles off the 288-unit canvas
+MAX_SRT_BYTES = 10 * 1024 * 1024
 SAMPLE_LINES = {
     "zh": "欢迎回到本频道",
     "en": "Welcome back to the channel",
@@ -111,10 +108,22 @@ def init_state() -> None:
         st.session_state.setdefault(key, list(value) if isinstance(value, list) else value)
 
 
-def keep_alive(*keys: str) -> None:
-    """Keep settings of widgets hidden in this run; Streamlit drops them otherwise."""
+def resend(*keys: str) -> None:
+    """Make Streamlit send these values to the browser, which otherwise shows what it remembers."""
     for key in keys:
         st.session_state[key] = st.session_state[key]
+
+
+def keep_alive(*keys: str) -> None:
+    """Keep settings of widgets hidden in this run; Streamlit drops them otherwise."""
+    resend(*keys)
+    st.session_state["_hidden_settings"].update(keys)
+
+
+def resend_hidden_settings() -> None:
+    """Call before drawing widgets: one that appears again would start empty in the browser."""
+    resend(*st.session_state.get("_hidden_settings", ()))
+    st.session_state["_hidden_settings"] = set()
 
 
 def on_target_language_change() -> None:
@@ -131,7 +140,7 @@ def on_interface_language_change() -> None:
     # A new format_func updates options, but the browser can retain the old
     # selected label. Writing the same value back makes Streamlit explicitly
     # send its freshly translated label on the next render.
-    keep_alive(*TRANSLATED_CHOICE_STATE_KEYS)
+    resend(*TRANSLATED_CHOICE_STATE_KEYS)
 
 
 # ── Subtitle style state ──────────────────────────────────────────────────
@@ -189,23 +198,10 @@ def resolved_font_name() -> str:
 def detect_video_orientation(local_path: str | None, uploaded_file) -> str | None:
     """Return 'portrait' or 'landscape' using ffprobe, or None if it cannot tell."""
     def probe(path: str) -> str | None:
-        proc = subprocess.run(
-            ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_streams", path],
-            capture_output=True, encoding="utf-8", errors="replace", timeout=10,
-        )
-        for stream in json.loads(proc.stdout or "{}").get("streams", []):
-            width, height = stream.get("width"), stream.get("height")
-            if stream.get("codec_type") != "video" or not width or not height:
-                continue
-            # Phones store portrait video sideways, with a note to rotate it.
-            rotation = next(
-                (data["rotation"] for data in stream.get("side_data_list", []) if "rotation" in data),
-                stream.get("tags", {}).get("rotate", 0),
-            )
-            if round(float(rotation)) % 180 == 90:
-                width, height = height, width
-            return "portrait" if height > width else "landscape"
-        return None
+        _, frame_size = probe_video(path)
+        if not frame_size:
+            return None
+        return "portrait" if frame_size[1] > frame_size[0] else "landscape"
 
     try:
         if local_path:
@@ -318,6 +314,8 @@ def request_job() -> None:
             errors["srt"] = t("Enter the path to your SRT file.")
         elif not Path(external_srt).exists():
             errors["srt"] = t("SRT file not found: {path}", path=external_srt)
+        elif state.subtitle_table and state.subtitle_table["error"]:
+            errors["srt"] = t("Correct the subtitle table first.")
 
     errors = {field: message for field, message in errors.items() if message}
     if errors:
@@ -331,20 +329,23 @@ def request_job() -> None:
 
 
 def request_reburn() -> None:
-    """Burn the last result's subtitles again, using the style chosen now."""
+    """Put the last result's subtitles into the video again, using the style chosen now."""
     queue_job("burn_only", **st.session_state.reburn)
 
 
 def queue_job(mode: str, **request) -> None:
+    st.session_state.job_progress_mode = mode
+    st.session_state["_job_request"] = request
+
+
+def reset_progress() -> None:
     state = st.session_state
     state.job_logs = []
     state.job_result = None
     state.job_progress = 0.0
     state.job_progress_stage = "start"
     state.job_progress_detail = ""
-    state.job_progress_mode = mode
     state.job_elapsed = None
-    state["_job_request"] = request
 
 
 def browse_output_directory() -> None:
@@ -370,19 +371,15 @@ def browse_output_directory() -> None:
 def build_job_config(request: dict) -> SubtitleJobConfig:
     state = st.session_state
     if state.job_progress_mode == "full":
-        languages = {
+        options = {
+            **request,
             "source_language": state.source_language, "target_language": state.target_language,
             "subtitle_mode": state.subtitle_mode, "render_mode": state.render_mode,
         }
-    else:
-        # Soft mode would contradict re-burning and produce a confusing output name.
-        languages = {
-            "source_language": "auto", "target_language": "zh",
-            "subtitle_mode": "single", "render_mode": "burned",
-        }
+    else:  # the settings on the page may belong to another video; see where state.reburn is set
+        options = {"render_mode": "burned", **request}
     return SubtitleJobConfig(
-        **request,
-        **languages,
+        **options,
         model_size=state.model_size,
         batch_size=state.batch_size,
         translation_workers=state.translation_workers,
@@ -397,8 +394,85 @@ def build_job_config(request: dict) -> SubtitleJobConfig:
             effect=state.ui_effect,
             bold=state.ui_bold,
             portrait=state.ui_orientation == "portrait",
+            source_scale=SMALL_SOURCE_SCALE if state.ui_source_size == "smaller" else 1.0,
         ),
     )
+
+
+# ── Subtitle table ────────────────────────────────────────────────────────
+
+def current_srt() -> Path | None:
+    """Return the subtitle file the page is about: the one to burn, or the last result's."""
+    state = st.session_state
+    if state.job_mode == "burn_only":
+        value = clean_path(state.external_srt_path)
+    else:
+        value = state.reburn["external_srt"] if state.reburn else ""
+    path = Path(value)
+    return path if value and path.is_file() and path.stat().st_size <= MAX_SRT_BYTES else None
+
+
+def load_subtitle_table() -> None:
+    """Read the current subtitle file into state.subtitle_table, unless it is there already."""
+    state = st.session_state
+    path, table = current_srt(), state.subtitle_table
+    if path is None:
+        state.subtitle_table = None
+        return
+    changed_at = path.stat().st_mtime_ns
+    same_file = table is not None and table["path"] == path and table["changed_at"] == changed_at
+    if same_file and table["ui_language"] == state.ui_language:
+        return
+    try:
+        content = path.read_bytes()
+        cues = parse_srt(read_subtitle_text(path))
+    except (OSError, ValueError):
+        cues = []
+    if not cues:  # the job itself explains what is wrong with the file
+        state.subtitle_table = None
+        return
+    if same_file:  # many edits must not turn two columns into one
+        bilingual = len(table["languages"]) == 2
+    else:
+        bilingual = path.stem.endswith("_bilingual") or is_bilingual(cues)
+    rows = rows_from_cues(cues, bilingual)
+    state["_table_number"] = state.get("_table_number", 0) + 1
+    state.subtitle_table = {
+        "path": path, "changed_at": changed_at,
+        # Translated column names make it a new table for the browser, so the rows must be up to date.
+        "ui_language": state.ui_language,
+        "key": f"subtitle_rows_{state['_table_number']}",
+        "rows": rows,
+        "languages": [
+            guess_language("".join(row[column] for row in rows[:50]))
+            for column in (("source", "text") if bilingual else ("text",))
+        ],
+        "original": table["original"] if same_file else content,
+        "edited": table["edited"] if same_file else False,
+        "error": None,
+    }
+
+
+def save_subtitle_table() -> None:
+    """Write the edited table to its SRT file. The browser keeps the table, so it is not read again."""
+    table = st.session_state.subtitle_table
+    try:
+        cues = cues_from_rows(apply_changes(table["rows"], st.session_state[table["key"]]))
+        table["path"].write_text(format_srt(cues), encoding="utf-8")
+    except (OSError, ValueError) as exc:
+        table["error"] = str(exc)
+    else:
+        table.update(error=None, edited=True, changed_at=table["path"].stat().st_mtime_ns)
+
+
+def restore_subtitles() -> None:
+    table = st.session_state.subtitle_table
+    try:
+        table["path"].write_bytes(table["original"])
+    except OSError as exc:  # e.g. locked by another program
+        table["error"] = str(exc)
+    else:
+        st.session_state.subtitle_table = None
 
 
 # ── HTML fragments ────────────────────────────────────────────────────────
@@ -417,7 +491,8 @@ def page_style() -> str:
 def preview_lines() -> list[str]:
     state = st.session_state
     if state.job_mode != "full":
-        return [SAMPLE_LINES[state.ui_language]]  # the SRT's language is unknown
+        languages = state.subtitle_table["languages"] if state.subtitle_table else [state.ui_language]
+        return [SAMPLE_LINES[language] for language in languages]
     target = state.target_language
     source = state.source_language
     if source == "auto":
@@ -446,12 +521,13 @@ def preview_html(soft: bool) -> str:
         outline, fill, stroke = state.ui_outline_width, state.ui_text_color, state.ui_outline_color
         effect, bold = state.ui_effect, state.ui_bold
 
+    lines = preview_lines()
     spans = []
-    for line in preview_lines():
-        ratio = FONT_EM_RATIOS.get(font, DEFAULT_EM_RATIO)
-        if font in LATIN_ONLY_FONTS and not line.isascii():
-            ratio = CJK_FALLBACK_EM_RATIO
-        spans.append(f'<span style="--k:{ratio}">{html.escape(line)}</span>')
+    for index, line in enumerate(lines):
+        css = f"--k:{font_em_ratio(font, line)}"
+        if len(lines) == 2 and index == 0 and state.ui_source_size == "smaller" and not soft:
+            css += f";--size:{round(size * SMALL_SOURCE_SCALE)}"
+        spans.append(f'<span style="{css}">{html.escape(line)}</span>')
 
     css_font = re.sub(r"[^\w .\-]", "", font)  # free text from the custom font field
     return (
@@ -566,18 +642,47 @@ def render_job_summary() -> None:
                 st.caption(t("Finished work is saved. Start again to continue from here."))
 
 
+def render_subtitle_table(running: bool) -> None:
+    table = st.session_state.subtitle_table
+    columns = {
+        "start": st.column_config.TextColumn(t("Start time"), width=112),
+        "end": st.column_config.TextColumn(t("End time"), width=112),
+        "source": st.column_config.TextColumn(t("Original")),
+        "text": st.column_config.TextColumn(t("Translation" if "source" in table["rows"][0] else "Subtitle text")),
+    }
+    with st.expander(t("Edit subtitles"), key="subtitle_editor"):
+        # Disabled instead of hidden during a job: an edit can arrive just after the click that started it.
+        st.data_editor(
+            table["rows"], key=table["key"], column_config=columns, num_rows="dynamic", hide_index=True,
+            # Narrow windows cut off the last column, and it is the translation that needs editing.
+            column_order=[column for column in ("start", "end", "text", "source") if column in table["rows"][0]],
+            placeholder="", disabled=running, on_change=save_subtitle_table,
+        )
+        with st.container(key="subtitle_editor_foot"):
+            if table["error"]:
+                st.error(t("Not saved.") + " " + translate_detail(table["error"], st.session_state.ui_language))
+            else:
+                st.caption(t(
+                    "Double-click a cell to edit it, tick a row to delete it, or add one at the end. "
+                    "Changes are saved to {name} right away.", name=table["path"].name,
+                ))
+            st.button(t("Undo all changes"), key="restore_subtitles", on_click=restore_subtitles,
+                      disabled=running or not (table["edited"] or table["error"]))
+
+
 def render_result_panel(running: bool):
     """Show the last result, or return a placeholder for the log of the running job.
 
-    The summary, the burn-again row and the log always fill the same three slots.
-    If one moved between runs, the browser could keep showing its old copy as well.
+    The summary, the subtitle table, the burn-again row and the log always fill the same four
+    slots. If one moved between runs, the browser could keep showing its old copy as well.
     """
     state = st.session_state
-    result = state.job_result
-    can_reburn = bool(state.reburn) and not running and all(
-        Path(state.reburn[key]).exists() for key in ("input_video", "external_srt")
+    result, table = state.job_result, state.subtitle_table
+    can_reburn = (
+        bool(state.reburn) and not running and Path(state.reburn["input_video"]).exists()
+        and current_srt() == Path(state.reburn["external_srt"])
     )
-    if not (running or result or can_reburn or state.job_logs):
+    if not (running or result or table or can_reburn or state.job_logs):
         return None
 
     if result:
@@ -586,15 +691,26 @@ def render_result_panel(running: bool):
     else:
         st.empty()
 
-    if can_reburn:
-        with st.container(key="reburn"):
-            st.caption(t(
-                "Changed the style or edited the SRT file? This replaces {name} without transcribing or translating again.",
-                name=Path(state.reburn["output_video"]).name,
-            ))
-            st.button(t("Burn again"), key="reburn_job", on_click=request_reburn)
+    if table:
+        render_subtitle_table(running)
     else:
         st.empty()
+
+    if can_reburn:
+        soft = state.reburn.get("render_mode") == "soft"
+        with st.container(key="reburn"):
+            st.caption(t(
+                "Edited the subtitles? This updates {name} without transcribing or translating again." if soft
+                else "Changed the style or the subtitles? This replaces {name} without transcribing or translating again.",
+                name=Path(state.reburn["output_video"]).name,
+            ))
+            st.button(t("Update video" if soft else "Burn again"), key="reburn_job", on_click=request_reburn,
+                      disabled=bool(table and table["error"]))
+    else:
+        st.empty()
+
+    if not (running or result or state.job_logs):
+        return None
 
     # The browser remembers a closed expander, so a failure gets its own, opened one.
     failed = bool(result) and not result["success"]
@@ -608,13 +724,19 @@ def render_result_panel(running: bool):
 # ── Page ──────────────────────────────────────────────────────────────────
 
 init_state()
+resend_hidden_settings()
 st.set_page_config(page_title=t("Video Translate Tool"), page_icon=str(ASSETS_DIR / "icon.svg"), layout="wide")
 st.html(page_style())
 
-job_request = st.session_state.pop("_job_request", None)
-form_errors = st.session_state.pop("_form_errors", {})
-# Changing any widget reruns the script, which would abort a job in progress.
+# The request stays until the job is finished or stopped. Should anything else rerun the script,
+# such as an edit in the subtitle table that arrives late, the job simply starts over.
+if st.session_state.get("stop_job"):  # the button was just clicked
+    st.session_state.pop("_job_request", None)
+job_request = st.session_state.get("_job_request")
 running = job_request is not None
+if running:
+    reset_progress()
+form_errors = st.session_state.pop("_form_errors", {})
 
 
 def choice(label: str, options: dict[str, str], key: str, **kwargs) -> str:
@@ -681,7 +803,7 @@ with job_area:
                 placeholder="D:/videos/example_zh.srt", disabled=running,
             )
             field_error("srt")
-            st.caption(t("Edit the subtitles in any text editor first, then render here."))
+            st.caption(t("The subtitles appear below the preview, where you can edit them first."))
     else:
         keep_alive("external_srt_path")
         with st.container(key="language_field", gap="xsmall"):
@@ -744,6 +866,7 @@ with job_area:
         st.button(t("Stop"), type="tertiary", key="stop_job", width="stretch")
 
 sync_detected_orientation(uploaded_file)
+load_subtitle_table()
 soft_subtitles = job_mode == "full" and st.session_state.render_mode == "soft"
 style_locked = running or soft_subtitles
 
@@ -781,6 +904,10 @@ with style_area:
             st.text_input(t("Custom font name"), key="custom_font_name", disabled=style_locked)
         else:
             keep_alive("custom_font_name")
+        if len(preview_lines()) == 2:
+            choice("Original line", SOURCE_SIZES, "ui_source_size", disabled=style_locked)
+        else:
+            keep_alive("ui_source_size")
 
 # ── Preview, progress and results ─────────────────────────────────────────
 with stage_area:
@@ -821,11 +948,14 @@ if running:
     job_result = st.session_state.job_result
     if job_result["output_srt"] and st.session_state.job_progress_mode == "full":
         st.session_state.external_srt_path = job_result["output_srt"]
-    if job_result["success"] and Path(job_result["output_video"]).suffix == ".mp4":  # .mkv has soft subtitles
+    if job_result["success"]:
         st.session_state.reburn = {
-            "input_video": job_request["input_video"],
-            "output_dir": job_request["output_dir"],
+            **job_request,
             "external_srt": job_result["output_srt"],
             "output_video": job_result["output_video"],
         }
+        if st.session_state.job_progress_mode == "full":
+            st.session_state.reburn["render_mode"] = st.session_state.render_mode
+            st.session_state.reburn["target_language"] = st.session_state.target_language
+    del st.session_state["_job_request"]
     st.rerun()  # unlock the form and show the result

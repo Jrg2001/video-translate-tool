@@ -13,7 +13,7 @@ sys.path.insert(0, str(ROOT))
 
 from streamlit.testing.v1 import AppTest
 
-from subtitle_pipeline import SubtitleJobConfig, SubtitlePipeline, run_subtitle_job
+from subtitle_pipeline import SubtitleJobConfig, SubtitlePipeline, SubtitleStyle, run_subtitle_job
 
 SRT = "1\n00:00:00,000 --> 00:00:02,000\nNEW 新字幕\n"
 
@@ -71,6 +71,29 @@ class RenderingTests(unittest.TestCase):
         self.assertTrue(any("Invalid data found" in line for line in result.logs), result.logs)
         self.assertEqual([path.name for path in earlier.parent.iterdir()], [earlier.name])
         self.assertEqual(earlier.read_bytes(), b"earlier video")
+
+    def test_original_line_is_smaller_and_long_lines_fit(self):
+        """Measure the lines of text in the picture: a small original above a normal translation."""
+        self.srt.write_text("1\n00:00:00,000 --> 00:00:02,000\nHHHHH\n国国国国国\n", encoding="utf-8")
+        video = self.video()
+
+        def line_heights(**style):
+            result = self.burn(video, style=SubtitleStyle(outline=0, **style))
+            self.assertTrue(result.success, result.logs)
+            frame = subprocess.run(
+                ["ffmpeg", "-v", "error", "-ss", "1", "-i", result.output_video, "-frames:v", "1",
+                 "-f", "rawvideo", "-pix_fmt", "gray", "-"], capture_output=True, check=True).stdout
+            bright = [max(frame[row * 640:(row + 1) * 640]) > 200 for row in range(360)]
+            starts = [row for row in range(1, 360) if bright[row] and not bright[row - 1]]
+            return [next(row for row in range(start, 360) if not bright[row]) - start for start in starts]
+
+        small, same = line_heights(source_scale=0.75), line_heights(source_scale=1.0)
+        self.assertEqual((len(small), len(same)), (2, 2))
+        self.assertAlmostEqual(small[0] / same[0], 0.75, delta=0.1)
+        self.assertEqual(small[1], same[1])
+
+        self.srt.write_text(f"1\n00:00:00,000 --> 00:00:02,000\n{'国国国国，' * 9}\n", encoding="utf-8")
+        self.assertEqual(len(line_heights()), 2)
 
     def test_soft_subtitles_replace_the_tracks_of_the_original(self):
         old = self.folder / "old.srt"

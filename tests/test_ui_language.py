@@ -1,5 +1,6 @@
 """Run with: python -m unittest discover -s tests -v"""
 
+import json
 import re
 import sys
 import tempfile
@@ -10,6 +11,8 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from streamlit.proto.WidgetStates_pb2 import WidgetState
+from streamlit.runtime.scriptrunner import RerunData, RerunException, StopException
 from streamlit.testing.v1 import AppTest
 
 from subtitle_pipeline import SubtitleJobResult
@@ -119,13 +122,18 @@ class InterfaceLanguageTests(unittest.TestCase):
         self.segment(app, "input_source").set_value("upload").run()
         self.segment(app, "job_mode").set_value("burn_only").run()
         app.run()
-        self.segment(app, "job_mode").set_value("full").run()
+        self.segment(app, "job_mode").set_value("full")
         self.segment(app, "input_source").set_value("local_path").run()
         self.assertFalse(app.exception)
         self.assertEqual(app.text_input(key="local_video_path").value, "D:/videos/a.mp4")
         self.assertEqual(app.selectbox(key="target_language").value, "ko")
         self.assertEqual(app.slider(key="batch_size").value, 5)
         self.assertEqual(self.segment(app, "subtitle_mode").value, "bilingual")
+        # A widget that appears again starts empty in the browser unless its value is sent.
+        for widget in (app.text_input(key="local_video_path"), app.slider(key="batch_size"),
+                       app.selectbox(key="target_language"), self.segment(app, "subtitle_mode"),
+                       self.segment(app, "ui_source_size")):
+            self.assertTrue(widget.proto.set_value, widget.key)
 
     def test_language_change_resends_selected_labels_to_browser(self):
         app = self.new_app()
@@ -309,6 +317,124 @@ class InterfaceLanguageTests(unittest.TestCase):
             subtitle.unlink()
             app.run()
             self.assertNotIn("reburn_job", [button.key for button in app.button])
+
+    def edit_table(self, app, edited=None, added=(), deleted=()):
+        """Rerun the page with the message the browser sends after an edit; it always lists all edits."""
+        states = app._tree.get_widget_states()
+        changes = {"edited_rows": edited or {}, "added_rows": list(added), "deleted_rows": list(deleted)}
+        states.widgets.append(WidgetState(id=app.dataframe[0].proto.id, string_value=json.dumps(changes)))
+        app._run(states)
+        self.assertFalse(app.exception)
+
+    def test_subtitles_are_edited_on_the_page(self):
+        with tempfile.TemporaryDirectory() as directory:
+            subtitle = Path(directory) / "edited.srt"
+            original = ("1\n00:00:00,000 --> 00:00:01,000\nHello\n你好\n\n"
+                        "2\n00:00:01,000 --> 00:00:02,000\nBye\n再见\n\n").encode("gbk")
+            subtitle.write_bytes(original)
+            app = self.new_app()
+            self.assertFalse(app.dataframe)
+            self.segment(app, "job_mode").set_value("burn_only").run()
+            app.text_input(key="external_srt_path").set_value(str(subtitle)).run()
+            self.assertEqual(list(app.dataframe[0].value.columns), ["start", "end", "source", "text"])
+            self.assertTrue(app.button(key="restore_subtitles").disabled)
+            self.assertEqual(subtitle.read_bytes(), original)
+
+            # The preview shows the two languages of this file, with a smaller original line.
+            self.assertEqual(re.findall(r";--size:(\d+)", preview(app)), ["20", "15"])
+            self.assertIn("Welcome back", preview(app))
+            self.segment(app, "ui_source_size").set_value("same").run()
+            self.assertEqual(re.findall(r";--size:(\d+)", preview(app)), ["20"])
+
+            self.edit_table(app, {"1": {"text": "拜拜"}}, [{"start": "0:03", "end": "0:04", "text": "完"}])
+            self.assertEqual(subtitle.read_text(encoding="utf-8"),
+                             "1\n00:00:00,000 --> 00:00:01,000\nHello\n你好\n\n"
+                             "2\n00:00:01,000 --> 00:00:02,000\nBye\n拜拜\n\n"
+                             "3\n00:00:03,000 --> 00:00:04,000\n完\n\n")
+            saved = subtitle.read_bytes()
+            self.edit_table(app, {"1": {"text": "拜拜", "end": "00:00:00,500"}})
+            self.assertEqual(app.error[0].value, "未保存。 这条字幕的结束时间要晚于开始时间：Bye")
+            self.assertEqual(subtitle.read_bytes(), saved)
+            self.edit_table(app, added=[{"text": "完"}])
+            self.assertEqual(app.error[0].value, "未保存。 这条字幕需要填写开始和结束时间，例如 00:01:02,500：完")
+            app.button(key="start_job").click()
+            self.edit_table(app, {"1": {"text": "拜拜", "end": "00:00:00,500"}})
+            self.assertIn("字幕表格里有一处时间需要先改正。", [item.value for item in app.error])
+
+            self.switch(app, "en")  # a new table, which starts from the saved file
+            self.assertEqual(list(app.dataframe[0].value["text"]), ["你好", "拜拜", "完"])
+            app.button(key="restore_subtitles").click().run()
+            self.assertEqual(subtitle.read_bytes(), original)
+            self.assertEqual(list(app.dataframe[0].value["text"]), ["你好", "再见"])
+
+            # Changes made in another program are shown, too.
+            subtitle.write_text("1\n00:00:00,000 --> 00:00:01,000\nOnly one line\n", encoding="utf-8")
+            app.run()
+            self.assertEqual(list(app.dataframe[0].value.columns), ["start", "end", "text"])
+            subtitle.write_text("nothing", encoding="utf-8")
+            app.run()
+            self.assertFalse(app.dataframe)
+
+    def start_burning(self, directory):
+        """Open the page, fill in a burn-only job and start it."""
+        video, subtitle = Path(directory) / "a.mp4", Path(directory) / "a.srt"
+        video.write_bytes(b"content")
+        subtitle.write_text("1\n00:00:00,000 --> 00:00:01,000\nHello\n", encoding="utf-8")
+        app = self.new_app()
+        self.segment(app, "job_mode").set_value("burn_only").run()
+        app.text_input(key="local_video_path").set_value(str(video))
+        app.text_input(key="external_srt_path").set_value(str(subtitle))
+        app.text_input(key="output_dir").set_value(directory)
+        app.button(key="start_job").click().run()
+        return app
+
+    def test_job_starts_over_when_something_else_reruns_the_page(self):
+        calls = []
+
+        def job(config, log_hook=None, progress_hook=None):
+            calls.append(config)
+            log_hook(f"attempt {len(calls)}")
+            if len(calls) == 1:
+                raise RerunException(RerunData())  # how Streamlit interrupts a running script
+            return SubtitleJobResult(config.input_video, config.external_srt, [], True)
+
+        with tempfile.TemporaryDirectory() as directory, patch("subtitle_pipeline.run_subtitle_job", side_effect=job):
+            app = self.start_burning(directory)
+            self.assertEqual(len(calls), 2)
+            self.assertTrue(app.session_state.job_result["success"])
+            self.assertEqual(app.session_state.job_logs, ["attempt 2"])
+            self.assertFalse(app.button(key="start_job").disabled)
+
+    def test_stopped_job_does_not_start_again(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch("subtitle_pipeline.run_subtitle_job", side_effect=StopException()) as job:
+            app = self.start_burning(directory)
+            self.assertTrue(app.button(key="start_job").disabled)
+            app.button(key="stop_job").click().run()
+            app.run()
+            job.assert_called_once()
+            self.assertFalse(app.button(key="start_job").disabled)
+            self.assertIn("已停止", status_text(app))
+
+    def test_soft_subtitles_can_be_updated_after_editing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            video, output, subtitle = (Path(directory) / name for name in ("a.mp4", "a_ja.mkv", "a_ja.srt"))
+            for file in (video, output, subtitle):
+                file.write_bytes(b"content")
+            result = SubtitleJobResult(str(output), str(subtitle), [], True)
+            with patch("subtitle_pipeline.run_subtitle_job", return_value=result) as job:
+                app = self.new_app()
+                app.text_input(key="local_video_path").set_value(str(video))
+                app.selectbox(key="target_language").set_value("ja")
+                self.segment(app, "render_mode").set_value("soft")
+                app.button(key="start_job").click().run()
+                self.segment(app, "render_mode").set_value("burned")
+                app.selectbox(key="target_language").set_value("ko").run()
+                self.assertEqual(app.button(key="reburn_job").label, "更新视频")
+                app.button(key="reburn_job").click().run()
+            config = job.call_args.args[0]
+            self.assertEqual((config.render_mode, config.target_language, config.output_video, config.external_srt),
+                             ("soft", "ja", str(output), str(subtitle)))
 
     def test_interrupted_progress_retranslates_from_original_details(self):
         app = self.new_app()

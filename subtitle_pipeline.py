@@ -1,57 +1,54 @@
-import codecs
 import collections
 import concurrent.futures
 import json
 import os
 import re
-import shutil
 import subprocess
 import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
-from datetime import timedelta
 from pathlib import Path
 from typing import Callable, Optional
 
-import budoux
 import openai
-from faster_whisper import WhisperModel, download_model
+from faster_whisper import WhisperModel, decode_audio, download_model
 from openai import OpenAI
 
 from job_cache import JobCache
-
-# Module-level singleton — avoids reloading the model on every call.
-_BUDOUX_ZH_PARSER = budoux.load_default_simplified_chinese_parser()
+from segmentation import merge_into_sentences, smooth_timing, split_sentence
+from srt_file import Cue, format_srt, is_bilingual, parse_srt, prepare_for_burning, read_subtitle_text
 
 # DeepSeek retires model names now and then; set DEEPSEEK_MODEL in .env to switch.
 DEFAULT_TRANSLATION_MODEL = "deepseek-flash"
 
 
+# whisper_prompt is an example of punctuated text in the language. Without it, Whisper often
+# leaves out all punctuation in Chinese, Japanese and Korean, or writes Traditional Chinese.
 LANGUAGE_CONFIG = {
     "zh": {
         "label": "Chinese (Simplified)",
         "translation_prompt": "natural Simplified Chinese",
+        "whisper_prompt": "你好！这是一段简体中文的录音，内容包括：新闻、访谈、讲解等。好的，我们开始吧。",
         "subtitle_language_code": "chi",
-        "tokenizer": "budoux",
     },
     "en": {
         "label": "English",
         "translation_prompt": "natural English",
+        "whisper_prompt": "Hello. Today, we will write this down carefully, with punctuation.",
         "subtitle_language_code": "eng",
-        "tokenizer": "whitespace",
     },
     "ja": {
         "label": "Japanese",
         "translation_prompt": "natural Japanese",
+        "whisper_prompt": "こんにちは。今日は、句読点を付けて、正しく書き起こします。",
         "subtitle_language_code": "jpn",
-        "tokenizer": "char",
     },
     "ko": {
         "label": "Korean",
         "translation_prompt": "natural Korean",
+        "whisper_prompt": "안녕하세요. 오늘은 문장 부호를 넣어, 정확하게 받아쓰겠습니다.",
         "subtitle_language_code": "kor",
-        "tokenizer": "words",
     },
 }
 
@@ -71,6 +68,22 @@ FONT_PRESETS = [
 # becomes Microsoft JhengHei, which draws Simplified Chinese with Traditional
 # Chinese letterforms, so the default must be a font the system ships with.
 DEFAULT_FONT_NAME = "Microsoft YaHei" if os.name == "nt" else "Noto Sans CJK SC"
+
+# FFmpeg draws SRT subtitles on a canvas this high and scales it to the picture.
+ASS_CANVAS_HEIGHT = 288
+# libass scales fonts by their Windows ascent + descent, so the visible em size is
+# smaller than FontSize by a ratio that depends on the font.
+DEFAULT_EM_RATIO = 0.691  # Noto Sans CJK
+CJK_FALLBACK_EM_RATIO = 0.758  # Microsoft YaHei, used when a Latin font lacks CJK glyphs
+FONT_EM_RATIOS = {
+    "Microsoft YaHei": 0.758, "Microsoft JhengHei": 0.752, "SimHei": 1.0,
+    "Arial": 0.895, "Segoe UI": 0.752,
+}
+LATIN_ONLY_FONTS = {"Arial", "Segoe UI"}
+SIDE_MARGIN = 0.03  # kept free left and right of the subtitles, as a share of the width
+
+# The original line of bilingual subtitles, compared with the translation below it.
+SMALL_SOURCE_SCALE = 0.75
 
 # How text is separated from the picture; outline_colour colours all three.
 SUBTITLE_EFFECTS = ("outline", "shadow", "box")
@@ -150,23 +163,6 @@ def load_env_file(env_path=".env"):
                 _KEYS_FROM_ENV_FILE.add(key)
 
 
-def read_subtitle_text(path: str | Path) -> str:
-    """Read an SRT file saved as UTF-8, UTF-16 or GBK. FFmpeg itself only accepts UTF-8."""
-    data = Path(path).read_bytes()
-    is_utf16 = data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE))
-    for encoding in ("utf-16",) if is_utf16 else ("utf-8-sig", "gb18030"):
-        try:
-            text = data.decode(encoding)
-            break
-        except UnicodeDecodeError:
-            continue
-    else:
-        raise ValueError("The SRT file's text encoding is not supported. Save it as UTF-8 and try again.")
-    if "-->" not in text:
-        raise ValueError("The SRT file contains no subtitles.")
-    return text
-
-
 def describe_translation_error(error: BaseException) -> str:
     """Explain the API problems a user can fix; keep the original text of any other."""
     if isinstance(error, openai.AuthenticationError):
@@ -178,6 +174,37 @@ def describe_translation_error(error: BaseException) -> str:
     if isinstance(error, openai.APIConnectionError):  # includes timeouts
         return "Could not reach DeepSeek. Check the network and try again."
     return f"DeepSeek request failed: {error}"
+
+
+def font_em_ratio(font_name: str, text: str) -> float:
+    if font_name in LATIN_ONLY_FONTS and not text.isascii():
+        return CJK_FALLBACK_EM_RATIO
+    return FONT_EM_RATIOS.get(font_name, DEFAULT_EM_RATIO)
+
+
+def probe_video(path: str | Path, ffprobe: str = "ffprobe") -> tuple[float | None, tuple[int, int] | None]:
+    """Return the duration and the (width, height) as seen by the viewer, or None where unknown."""
+    try:
+        result = subprocess.run(
+            [ffprobe, "-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", str(path)],
+            capture_output=True, encoding="utf-8", errors="replace", timeout=10,
+        )
+        info = json.loads(result.stdout or "{}")
+        duration = float(info.get("format", {}).get("duration") or 0) or None
+        for stream in info.get("streams", []):
+            width, height = stream.get("width"), stream.get("height")
+            if stream.get("codec_type") != "video" or not width or not height:
+                continue
+            # Phones store portrait video sideways, with a note to rotate it.
+            rotation = next(
+                (data["rotation"] for data in stream.get("side_data_list", []) if "rotation" in data),
+                stream.get("tags", {}).get("rotate", 0),
+            )
+            sideways = round(float(rotation)) % 180 == 90
+            return duration, (height, width) if sideways else (width, height)
+        return duration, None
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None, None
 
 
 def hex_to_ass_colour(hex_color: str, default: str) -> str:
@@ -205,6 +232,7 @@ class SubtitleStyle:
     effect: str = "outline"
     bold: bool = False
     portrait: bool = False
+    source_scale: float = SMALL_SOURCE_SCALE  # size of the original line in bilingual subtitles
 
 
 @dataclass
@@ -258,6 +286,7 @@ class SubtitlePipeline:
             "bilingual" if self.config.subtitle_mode == "bilingual" else "single"
         )
         self.media_duration: Optional[float] = None
+        self.frame_size: Optional[tuple[int, int]] = None
         self._last_reported_progress: float = -1.0
         self._stop_translation = threading.Event()
 
@@ -363,49 +392,11 @@ class SubtitlePipeline:
         output_dir.mkdir(parents=True, exist_ok=True)
         return output_dir
 
-    def _format_timestamp(self, seconds: float) -> str:
-        td = timedelta(seconds=seconds)
-        total_seconds = int(td.total_seconds())
-        hours, remainder = divmod(total_seconds, 3600)
-        minutes, secs = divmod(remainder, 60)
-        milliseconds = int((seconds - total_seconds) * 1000)
-        return f"{hours:02d}:{minutes:02d}:{secs:02d},{milliseconds:03d}"
-
-    def _resolve_ffprobe_path(self) -> Optional[str]:
+    def _resolve_ffprobe_path(self) -> str:
+        """Prefer the ffprobe that sits next to a custom ffmpeg_exe."""
         ffmpeg_path = Path(self.config.ffmpeg_exe)
-        ffprobe_name = "ffprobe.exe" if os.name == "nt" else "ffprobe"
-        if ffmpeg_path.parent != Path("."):
-            sibling_path = ffmpeg_path.parent / ffprobe_name
-            if sibling_path.exists():
-                return str(sibling_path)
-        return shutil.which("ffprobe")
-
-    def _probe_media_duration(self) -> Optional[float]:
-        ffprobe_path = self._resolve_ffprobe_path()
-        if not ffprobe_path:
-            return None
-
-        try:
-            result = subprocess.run(
-                [
-                    ffprobe_path,
-                    "-v",
-                    "error",
-                    "-show_entries",
-                    "format=duration",
-                    "-of",
-                    "default=noprint_wrappers=1:nokey=1",
-                    str(self.input_path),
-                ],
-                capture_output=True,
-                encoding="utf-8",
-                errors="replace",
-                check=True,
-            )
-            duration = float(result.stdout.strip())
-            return duration if duration > 0 else None
-        except (subprocess.SubprocessError, ValueError):
-            return None
+        sibling = ffmpeg_path.with_name("ffprobe.exe" if os.name == "nt" else "ffprobe")
+        return str(sibling) if ffmpeg_path.parent != Path(".") and sibling.exists() else "ffprobe"
 
     def _sanitize_style(self, style: SubtitleStyle) -> SubtitleStyle:
         font_name = style.font_name.strip() or DEFAULT_FONT_NAME
@@ -432,6 +423,7 @@ class SubtitlePipeline:
             effect=style.effect if style.effect in SUBTITLE_EFFECTS else "outline",
             bold=bool(style.bold),
             portrait=bool(style.portrait),
+            source_scale=min(max(float(style.source_scale), 0.5), 1.0),
         )
 
     def _normalize_text(self, text: str) -> str:
@@ -520,360 +512,6 @@ class SubtitlePipeline:
         language_profile = self._get_language_config(self.config.target_language)
         return language_profile.get("subtitle_language_code", "und")
 
-    def _tokenize_target_text(self, text: str) -> list[str]:
-        language_profile = self._get_language_config(self.config.target_language)
-        tokenizer = language_profile["tokenizer"]
-
-        if tokenizer == "budoux":
-            # Returns display-appropriate phrase chunks, not individual chars/words.
-            return _BUDOUX_ZH_PARSER.parse(text)
-        if tokenizer in ("whitespace", "words"):
-            return text.split()
-        return [char for char in text if not char.isspace()]
-
-    def _word_separator(self, language_code: Optional[str]) -> str:
-        """Chinese and Japanese are written without spaces between words."""
-        tokenizer = self._get_language_config(language_code)["tokenizer"] if language_code in LANGUAGE_CONFIG else ""
-        return "" if tokenizer in ("budoux", "char") else " "
-
-    def _join_source_words(self, words: list[str]) -> str:
-        joined = " ".join(word for word in words if word)
-        joined = re.sub(r"\s+([,.!?;:])", r"\1", joined)
-        return joined.strip()
-
-    def _group_translation_tokens(self, tokens: list[str]) -> list[str]:
-        language_profile = self._get_language_config(self.config.target_language)
-        tokenizer = language_profile["tokenizer"]
-
-        if tokenizer == "whitespace":
-            return self._split_english_tokens(tokens)
-        if tokenizer == "budoux":
-            return self._group_budoux_phrases(tokens, max_chars=20)
-        if tokenizer == "words":
-            return self._group_character_tokens(tokens, target_chars=18, max_chars=24, separator=" ")
-        if tokenizer == "char":
-            return self._group_character_tokens(tokens, target_chars=18, max_chars=24)
-        return self._group_character_tokens(tokens, target_chars=14, max_chars=18)
-
-    def _is_weak_english_start(self, token: str) -> bool:
-        normalized = token.strip(".,!?;:").lower()
-        return normalized in {
-            "a", "an", "the",
-            "to", "of", "in", "on", "at", "for", "by", "with", "from", "into", "onto",
-            "and", "or", "but", "nor", "so", "yet",
-        }
-
-    def _is_weak_english_end(self, token: str) -> bool:
-        """Return True if this token is a poor choice to end a subtitle line on."""
-        normalized = token.strip(".,!?;:").lower()
-        return normalized in {
-            "a", "an", "the",
-            "to", "of", "in", "on", "at", "for", "by", "with", "as",
-            "and", "or", "but",
-            "his", "her", "its", "their", "our", "my", "your",
-            "not", "also",
-        }
-
-    def _score_english_break(self, left_tokens: list[str], right_tokens: list[str]) -> float:
-        if not left_tokens or not right_tokens:
-            return float("-inf")
-
-        left_text = " ".join(left_tokens)
-        right_text = " ".join(right_tokens)
-        left_word_count = len(left_tokens)
-        right_word_count = len(right_tokens)
-        score = 0.0
-
-        if left_tokens[-1].endswith((".", "?", "!")):
-            score += 4.0
-        elif left_tokens[-1].endswith((",", ";", ":")):
-            score += 3.0
-
-        if 6 <= left_word_count <= 8:
-            score += 2.0
-        elif 4 <= left_word_count <= 10:
-            score += 1.0
-
-        left_len = len(left_text)
-        right_len = len(right_text)
-        if 28 <= left_len <= 38:
-            score += 1.5
-        elif left_len <= 48:
-            score += 0.5
-
-        score -= abs(left_len - right_len) / 12
-
-        if right_word_count < 3:
-            score -= 4.0
-        elif right_word_count < 4:
-            score -= 1.5
-
-        if self._is_weak_english_start(right_tokens[0]):
-            score -= 4.5
-
-        if self._is_weak_english_end(left_tokens[-1]):
-            score -= 4.5
-
-        if left_word_count < 3:
-            score -= 3.0
-
-        return score
-
-    def _split_english_tokens(
-        self,
-        tokens: list[str],
-        target_words: int = 7,
-        max_words: int = 10,
-        target_chars: int = 34,
-        max_chars: int = 46,
-    ) -> list[str]:
-        if not tokens:
-            return []
-
-        chunks: list[str] = []
-        start = 0
-
-        while start < len(tokens):
-            remaining_tokens = tokens[start:]
-            if len(remaining_tokens) <= max_words and len(" ".join(remaining_tokens)) <= max_chars:
-                chunks.append(" ".join(remaining_tokens))
-                break
-
-            min_break = min(start + 3, len(tokens) - 1)
-            max_break = min(start + max_words, len(tokens) - 1)
-            best_break = None
-            best_score = float("-inf")
-
-            for break_index in range(min_break, max_break + 1):
-                left_tokens = tokens[start:break_index]
-                right_tokens = tokens[break_index:]
-                if not left_tokens or not right_tokens:
-                    continue
-
-                left_text = " ".join(left_tokens)
-                if len(left_text) > max_chars:
-                    break
-
-                score = self._score_english_break(left_tokens, right_tokens)
-                score -= abs(len(left_tokens) - target_words) * 0.35
-                score -= abs(len(left_text) - target_chars) * 0.04
-
-                if score > best_score:
-                    best_score = score
-                    best_break = break_index
-
-            if best_break is None:
-                best_break = min(start + target_words, len(tokens) - 1)
-            best_break = max(best_break, start + 1)  # a long URL may be the only token left
-
-            chunks.append(" ".join(tokens[start:best_break]))
-            start = best_break
-
-        chunks = self._merge_short_english_chunks(chunks)
-        return chunks
-
-    def _merge_short_english_chunks(self, chunks: list[str]) -> list[str]:
-        if not chunks:
-            return []
-
-        merged_chunks: list[str] = []
-        for chunk in chunks:
-            word_count = len(chunk.split())
-            if merged_chunks and word_count < 3:
-                merged_chunks[-1] = f"{merged_chunks[-1]} {chunk}".strip()
-            else:
-                merged_chunks.append(chunk)
-
-        if len(merged_chunks) >= 2:
-            last_words = merged_chunks[-1].split()
-            prev_words = merged_chunks[-2].split()
-            should_merge = (
-                len(last_words) < 3
-                or (last_words and self._is_weak_english_start(last_words[0]))
-                or (prev_words and self._is_weak_english_end(prev_words[-1]))
-            )
-            if should_merge:
-                merged_chunks[-2] = f"{merged_chunks[-2]} {merged_chunks[-1]}".strip()
-                merged_chunks.pop()
-
-        return merged_chunks
-
-    def _is_dangling_chinese_phrase(self, phrase: str) -> bool:
-        """Return True if this budoux phrase is a modifier that shouldn't end a subtitle line.
-
-        Short phrases (≤ 4 chars) that start with a demonstrative, conjunction, or
-        preposition are treated as dangling — they should attach to whatever follows.
-        Examples: 这场、那次、并质疑、在于、且.
-        """
-        if not phrase:
-            return False
-        dangling_starters = set(
-            "这那此该某每各其"         # demonstratives / determiners
-            "并且或与和但而及还"        # conjunctions
-            "在于从向往对为以被把将让使" # prepositions / causatives
-            "如若当虽因"               # conditionals
-        )
-        return len(phrase) <= 4 and phrase[0] in dangling_starters
-
-    def _group_budoux_phrases(self, phrases: list[str], max_chars: int = 20) -> list[str]:
-        """Group budoux phrase tokens into subtitle lines by concatenating up to max_chars.
-
-        Unlike _group_character_tokens, tokens here are already display-appropriate
-        phrase chunks (e.g. ['国务卿', '马克·鲁比奥', '称赞了这次演讲']), so we
-        never split mid-phrase — we only break between phrase boundaries.
-
-        When the last phrase added to the current line is a dangling modifier
-        (e.g. '这场', '并质疑'), the next phrase is absorbed into the same line
-        before flushing, even if this causes a slight overrun of max_chars.
-        """
-        if not phrases:
-            return []
-
-        chunks: list[str] = []
-        current_line = ""
-        last_phrase = ""
-
-        for phrase in phrases:
-            if not current_line:
-                current_line = phrase
-                last_phrase = phrase
-            elif len(current_line) + len(phrase) <= max_chars:
-                current_line += phrase
-                last_phrase = phrase
-            else:
-                if self._is_dangling_chinese_phrase(last_phrase):
-                    # Absorb next phrase to fix the dangling end, then flush.
-                    # A slightly longer line is far better than a subtitle
-                    # ending on a dangling word like "这场" or "并质疑".
-                    current_line += phrase
-                    chunks.append(current_line)
-                    current_line = ""
-                    last_phrase = ""
-                else:
-                    chunks.append(current_line)
-                    current_line = phrase
-                    last_phrase = phrase
-
-        if current_line:
-            chunks.append(current_line)
-
-        return self._merge_short_chunks(chunks, min_length=4, separator="")
-
-    def _group_character_tokens(
-        self, tokens: list[str], target_chars: int, max_chars: int, separator: str = "",
-    ) -> list[str]:
-        chunks: list[str] = []
-        current = ""
-        punctuation = "，。！？；：、,.!?;:"  # never starts a line
-
-        for token in tokens:
-            extended = f"{current}{separator}{token}" if current else token
-            if current and len(extended) > max_chars and token not in punctuation:
-                chunks.append(current)
-                current = token
-                continue
-
-            current = extended
-            if len(current) >= target_chars and token[-1] in punctuation:
-                chunks.append(current)
-                current = ""
-
-        if current:
-            chunks.append(current)
-
-        return self._merge_short_chunks(chunks, min_length=4, separator=separator)
-
-    def _merge_short_chunks(self, chunks: list[str], min_length: int, separator: str) -> list[str]:
-        merged_chunks: list[str] = []
-        for chunk in chunks:
-            if merged_chunks and len(chunk) < min_length:
-                merged_chunks[-1] = f"{merged_chunks[-1]}{separator}{chunk}".strip()
-            else:
-                merged_chunks.append(chunk)
-
-        if len(merged_chunks) >= 2 and len(merged_chunks[-1]) < min_length:
-            merged_chunks[-2] = f"{merged_chunks[-2]}{separator}{merged_chunks[-1]}".strip()
-            merged_chunks.pop()
-
-        return [chunk for chunk in merged_chunks if chunk]
-
-    def _compute_word_boundaries(self, total_words: int, chunk_texts: list[str]) -> list[int]:
-        if total_words <= 0:
-            return [0, 0]
-
-        total_chars = sum(len(text) for text in chunk_texts)
-        boundaries = [0]
-        consumed_chars = 0
-
-        for text in chunk_texts[:-1]:
-            consumed_chars += len(text)
-            ratio = consumed_chars / total_chars if total_chars else 0
-            boundary = round(ratio * total_words)
-            boundary = max(boundaries[-1] + 1, boundary)
-            boundary = min(boundary, total_words - (len(chunk_texts) - len(boundaries)))
-            boundaries.append(boundary)
-
-        boundaries.append(total_words)
-        return boundaries
-
-    def _assign_chunk_timestamps(self, segment: dict, chunk_texts: list[str]) -> list[tuple[float, float]]:
-        if not chunk_texts:
-            return []
-
-        segment_start = segment["start"]
-        segment_end = segment["end"]
-        duration = max(segment_end - segment_start, 0.01)
-        words = segment.get("words") or []
-
-        if len(chunk_texts) == 1:
-            return [(segment_start, segment_end)]
-
-        if len(words) < len(chunk_texts):  # too few word times: share the segment by text length
-            total_chars = sum(len(text) for text in chunk_texts)
-            current_start = segment_start
-            ranges: list[tuple[float, float]] = []
-            for index, text in enumerate(chunk_texts):
-                if index == len(chunk_texts) - 1:
-                    current_end = segment_end
-                else:
-                    ratio = len(text) / total_chars if total_chars else 1 / len(chunk_texts)
-                    current_end = current_start + duration * ratio
-                ranges.append((current_start, current_end))
-                current_start = current_end
-            return ranges
-
-        boundaries = self._compute_word_boundaries(len(words), chunk_texts)
-        ranges: list[tuple[float, float]] = []
-        for index in range(len(chunk_texts)):
-            start_word_index = boundaries[index]
-            end_word_index = boundaries[index + 1] - 1
-            start_time = words[start_word_index].get("start", segment_start)
-            end_time = words[end_word_index].get("end", segment_end)
-            ranges.append((start_time, end_time))
-
-        adjusted_ranges: list[tuple[float, float]] = []
-        min_duration = 0.8
-        for index, (start_time, end_time) in enumerate(ranges):
-            start_time = max(start_time, segment_start)
-            end_time = min(end_time, segment_end)
-            if index > 0:
-                start_time = max(start_time, adjusted_ranges[-1][1])
-            if end_time <= start_time:
-                end_time = min(segment_end, start_time + 0.05)
-            adjusted_ranges.append((start_time, end_time))
-
-        if duration >= len(adjusted_ranges) * min_duration:
-            for index in range(len(adjusted_ranges) - 1):
-                start_time, end_time = adjusted_ranges[index]
-                if end_time - start_time < min_duration:
-                    new_end = min(segment_end, start_time + min_duration)
-                    adjusted_ranges[index] = (start_time, new_end)
-                    next_start, next_end = adjusted_ranges[index + 1]
-                    adjusted_ranges[index + 1] = (max(new_end, next_start), next_end)
-
-        adjusted_ranges[-1] = (adjusted_ranges[-1][0], segment_end)
-        return adjusted_ranges
-
     def transcribe(self) -> list[dict]:
         self._log("[Step 1/4] Transcribing audio with Whisper...")
         self._report_progress("transcribe", 5, "Loading Whisper and transcribing audio")
@@ -883,6 +521,9 @@ class SubtitlePipeline:
         else:
             segments, language = self._run_whisper()
             self.cache.save_transcription(segments, language)
+
+        # Whisper often stops in the middle of a sentence, which translates badly.
+        segments = merge_into_sentences(segments, language)
 
         self.detected_source_language = self._normalize_language_code(language)
         if self.detected_source_language:
@@ -898,25 +539,29 @@ class SubtitlePipeline:
 
         if segments:
             self.media_duration = max(seg["end"] for seg in segments) or None
-        self._report_progress("transcribe", 25, f"{len(segments)} segments")
-        self._log(f" -> Transcription complete: {len(segments)} segments")
+        self._report_progress("transcribe", 25, f"{len(segments)} sentences")
+        self._log(f" -> Transcription complete: {len(segments)} sentences")
         return segments
 
     def _run_whisper(self) -> tuple[list[dict], str]:
-        transcribe_kwargs: dict = {
-            "word_timestamps": True,
-        }
-        if self.config.source_language != "auto":
-            transcribe_kwargs["language"] = self.config.source_language
-            label = self._get_language_config(self.config.source_language)["label"]
-            self._log(f" -> Using user-selected source language for Whisper: {label} ({self.config.source_language})")
-        else:
-            self._log(" -> Whisper source language mode: auto detect")
-
-        # faster-whisper returns a lazy generator + info object (not a dict)
         if self.whisper_model is None:
             self.whisper_model = self._load_whisper()
-        segments_iter, info = self.whisper_model.transcribe(str(self.input_path), **transcribe_kwargs)
+        audio = decode_audio(str(self.input_path))
+        if self.config.source_language != "auto":
+            language = self.config.source_language
+            label = self._get_language_config(language)["label"]
+            self._log(f" -> Using user-selected source language for Whisper: {label} ({language})")
+        else:
+            self._log(" -> Whisper source language mode: auto detect")
+            language = self.whisper_model.detect_language(audio)[0]
+
+        # faster-whisper returns a lazy generator + info object (not a dict)
+        segments_iter, info = self.whisper_model.transcribe(
+            audio,
+            language=language,
+            word_timestamps=True,
+            initial_prompt=LANGUAGE_CONFIG.get(language, {}).get("whisper_prompt"),
+        )
 
         # Materialise the generator and convert objects -> dicts so the rest
         # of the pipeline works without any further changes.
@@ -1008,6 +653,7 @@ class SubtitlePipeline:
             '[{"id": 1, "translation": "..."}]. '
             "Items are consecutive subtitles and may stop in the middle of a sentence: use the others as context, "
             "but keep the words of each item in its own translation. "
+            "Viewers have little time to read, so prefer short, natural wording without leaving out information. "
             "Do not omit, merge or split items. Do not return Markdown, code fences, or explanations."
         )
         payload = json.dumps(
@@ -1061,7 +707,7 @@ class SubtitlePipeline:
             index: text for index, text in self.cache.translations(target).items() if index < total_segments
         }
         if translations:
-            self._log(f" -> Continuing: {len(translations)} of {total_segments} segments were already translated")
+            self._log(f" -> Continuing: {len(translations)} of {total_segments} sentences were already translated")
         pending = [index for index in range(total_segments) if index not in translations]
         size = self.config.batch_size
         batches = [pending[start:start + size] for start in range(0, len(pending), size)]
@@ -1138,147 +784,25 @@ class SubtitlePipeline:
         if error:
             raise RuntimeError(describe_translation_error(error)) from error
 
-    def _split_translated_segment(self, segment: dict) -> list[dict]:
-        translated_text = self._normalize_text(segment["translated_text"])
-        tokens = self._tokenize_target_text(translated_text)
-        chunk_texts = self._group_translation_tokens(tokens)
+    def build_subtitle_chunks(self, sentences: list[dict]) -> list[Cue]:
+        """Divide translated sentences into timed subtitles."""
+        language = self.config.target_language
+        chunks: list[dict] = []
+        for sentence in sentences:
+            chunks.extend(split_sentence(
+                sentence, sentence["translated_text"], language, same_text=self._should_skip_translation(),
+            ))
+        bilingual = self._is_effective_bilingual()
+        return [
+            Cue(chunk["start"], chunk["end"],
+                f'{chunk["source_text"]}\n{chunk["text"]}' if bilingual else chunk["text"])
+            for chunk in smooth_timing(chunks)
+        ]
 
-        if self.config.verbose and self.config.target_language == "en" and chunk_texts:
-            self._log("[EN chunking]")
-            self._log(f"Original: {translated_text}")
-            for index, chunk_text in enumerate(chunk_texts, start=1):
-                self._log(f"{index}. {chunk_text}")
-
-        if not chunk_texts:
-            return [
-                {
-                    "start": segment["start"],
-                    "end": segment["end"],
-                    "text": translated_text,
-                }
-            ]
-
-        time_ranges = self._assign_chunk_timestamps(segment, chunk_texts)
-        subtitle_chunks = []
-        for chunk_text, (start_time, end_time) in zip(chunk_texts, time_ranges):
-            subtitle_chunks.append({"start": start_time, "end": end_time, "text": chunk_text})
-        return subtitle_chunks
-
-    def _split_bilingual_segment(self, segment: dict) -> list[dict]:
-        source_text = self._normalize_text(segment["source_text"])
-        translated_text = self._normalize_text(segment["translated_text"])
-        translated_tokens = self._tokenize_target_text(translated_text)
-        translated_chunk_texts = self._group_translation_tokens(translated_tokens)
-
-        if self.config.verbose and self.config.target_language == "en" and translated_chunk_texts:
-            self._log("[EN chunking]")
-            self._log(f"Original: {translated_text}")
-            for index, chunk_text in enumerate(translated_chunk_texts, start=1):
-                self._log(f"{index}. {chunk_text}")
-
-        if not translated_chunk_texts:
-            return [
-                {
-                    "start": segment["start"],
-                    "end": segment["end"],
-                    "source_text": source_text,
-                    "translated_text": translated_text,
-                }
-            ]
-
-        time_ranges = self._assign_chunk_timestamps(segment, translated_chunk_texts)
-        # Whisper's words carry their own leading spaces, so joining them as they are
-        # is right for languages with and without spaces.
-        source_tokens = [word["word"] for word in segment.get("words") or [] if word.get("word", "").strip()]
-        join = "".join
-        if not source_tokens:
-            source_tokens, join = source_text.split(), self._join_source_words
-
-        if len(source_tokens) < len(translated_chunk_texts):
-            source_chunk_texts = [source_text] * len(translated_chunk_texts)
-        else:
-            boundaries = self._compute_word_boundaries(len(source_tokens), translated_chunk_texts)
-            source_chunk_texts = [
-                join(source_tokens[start:end]) for start, end in zip(boundaries, boundaries[1:])
-            ]
-
-        bilingual_chunks = []
-        for source_chunk_text, translated_chunk_text, (start_time, end_time) in zip(
-            source_chunk_texts, translated_chunk_texts, time_ranges
-        ):
-            bilingual_chunks.append(
-                {
-                    "start": start_time,
-                    "end": end_time,
-                    "source_text": self._normalize_text(source_chunk_text),
-                    "translated_text": translated_chunk_text,
-                }
-            )
-        return bilingual_chunks
-
-    def _merge_short_duration_chunks(self, chunks: list[dict], min_duration: float = 1.2) -> list[dict]:
-        """Merge any subtitle chunk shorter than min_duration seconds into its predecessor.
-
-        This should only be called on chunks from a *single* Whisper segment so that
-        short chunks are never merged across unrelated utterances.
-        """
-        if len(chunks) <= 1:
-            return chunks
-
-        target_sep = self._word_separator(self.config.target_language)
-        source_sep = self._word_separator(self.effective_source_language)
-
-        result = [chunks[0]]
-        for chunk in chunks[1:]:
-            duration = chunk["end"] - chunk["start"]
-            if duration < min_duration:
-                prev = result[-1]
-                if self._is_effective_bilingual():
-                    source_text = prev["source_text"]
-                    if chunk["source_text"] != source_text:  # a short source line is shown with every chunk
-                        source_text = (source_text + source_sep + chunk["source_text"]).strip()
-                    result[-1] = {
-                        "start": prev["start"],
-                        "end": chunk["end"],
-                        "source_text": source_text,
-                        "translated_text": (prev["translated_text"] + target_sep + chunk["translated_text"]).strip(),
-                    }
-                else:
-                    result[-1] = {
-                        "start": prev["start"],
-                        "end": chunk["end"],
-                        "text": (prev["text"] + target_sep + chunk["text"]).strip(),
-                    }
-            else:
-                result.append(chunk)
-        return result
-
-    def build_subtitle_chunks(self, translated_segments: list[dict]) -> list[dict]:
-        subtitle_chunks: list[dict] = []
-        for segment in translated_segments:
-            if self._is_effective_bilingual():
-                seg_chunks = self._split_bilingual_segment(segment)
-            else:
-                seg_chunks = self._split_translated_segment(segment)
-            # Merge short-duration chunks *within this segment only* to avoid
-            # concatenating unrelated utterances across Whisper segment boundaries.
-            seg_chunks = self._merge_short_duration_chunks(seg_chunks)
-            subtitle_chunks.extend(seg_chunks)
-        return subtitle_chunks
-
-    def write_srt(self, subtitle_chunks: list[dict]) -> str:
+    def write_srt(self, cues: list[Cue]) -> str:
         self._log("[Step 3/4] Writing subtitle file...")
         self._report_progress("write_srt", 55, "Writing subtitle file")
-        entries = []
-        for index, chunk in enumerate(subtitle_chunks, start=1):
-            if self._is_effective_bilingual():
-                text = f'{chunk["source_text"]}\n{chunk["translated_text"]}'
-            else:
-                text = chunk["text"]
-            start, end = self._format_timestamp(chunk["start"]), self._format_timestamp(chunk["end"])
-            entries.append(f"{index}\n{start} --> {end}\n{text}\n\n")
-        content = "".join(entries)
-
+        content = format_srt(cues)
         self._keep_previous_srt(content)
         Path(self.output_srt).write_text(content, encoding="utf-8")
 
@@ -1311,6 +835,28 @@ class SubtitlePipeline:
         except Exception:
             return False
 
+    def _canvas_width(self) -> int:
+        """Return the canvas width that matches the shape of the picture.
+
+        FFmpeg assumes a 384x288 (4:3) canvas, which makes outlines uneven: on
+        portrait video they come out thin at the sides and thick above and below.
+        """
+        width, height = self.frame_size or ((9, 16) if self.config.style.portrait else (16, 9))
+        return round(ASS_CANVAS_HEIGHT * width / height)
+
+    def _fit_to_picture(self, subtitles: str) -> str:
+        """Break long lines between words, before FFmpeg breaks them wherever the picture ends."""
+        cues = parse_srt(subtitles)
+        if not cues:
+            return subtitles
+        style = self.config.style
+        bilingual = Path(self.output_srt).stem.endswith("_bilingual") or is_bilingual(cues)
+        em = style.font_size * font_em_ratio(style.font_name, subtitles)
+        usable = self._canvas_width() * (1 - 2 * SIDE_MARGIN)
+        # text_width() counts half an em as 1. Wide letters such as W and bold text need some room.
+        line_width = 2 * usable / em * (0.85 if style.bold else 0.92)
+        return prepare_for_burning(cues, line_width, style.source_scale if bilingual else 1.0, style.font_size)
+
     def _subtitle_style_string(self) -> str:
         style = self.config.style
         colour = style.outline_colour[4:]  # BBGGRR, without the &HAA alpha prefix
@@ -1321,11 +867,8 @@ class SubtitlePipeline:
             # One box behind all lines, 75% opaque; here Shadow is the padding.
             "box": f"BorderStyle=4,BackColour=&H40{colour},Outline=0,Shadow=2",
         }[style.effect]
-        # FFmpeg assumes a 384x288 (4:3) canvas, which makes outlines uneven: on
-        # portrait video they come out thin at the sides and thick above and
-        # below. Matching the canvas to the frame shape keeps them even.
-        canvas_width = 162 if style.portrait else 512
-        side_margin = round(canvas_width * 0.03)
+        canvas_width = self._canvas_width()
+        side_margin = round(canvas_width * SIDE_MARGIN)
         return (
             f"PlayResX={canvas_width},MarginL={side_margin},MarginR={side_margin},"
             f"FontName={style.font_name},"
@@ -1346,8 +889,10 @@ class SubtitlePipeline:
                 raise RuntimeError(
                     "The existing output video is open in another program. Close it and try again."
                 ) from None
-        if not self.media_duration:
-            self.media_duration = self._probe_media_duration()
+        duration, self.frame_size = probe_video(self.input_path, self._resolve_ffprobe_path())
+        self.media_duration = self.media_duration or duration
+        if self.config.render_mode == "burned":
+            subtitles = self._fit_to_picture(subtitles)
 
         # Finish the file before giving it its real name, so stopping or failing
         # neither leaves half a video behind nor damages an earlier one.
@@ -1377,8 +922,9 @@ class SubtitlePipeline:
             "-y",
             "-i", str(self.input_path),
         ]
+        step = "2/2" if self.config.external_srt else "4/4"
         if self.config.render_mode == "soft":
-            self._log("[Step 4/4] Muxing soft subtitles into video...")
+            self._log(f"[Step {step}] Muxing soft subtitles into video...")
             return [
                 *command,
                 "-i", "subtitles.srt",
@@ -1391,7 +937,7 @@ class SubtitlePipeline:
                 str(output),
             ]
 
-        self._log("[Step 4/4] Burning subtitles into video...")
+        self._log(f"[Step {step}] Burning subtitles into video...")
         if self._probe_nvenc_available():
             self._log(" -> Encoder: h264_nvenc (GPU)")
             encoder_args = [
@@ -1487,7 +1033,6 @@ class SubtitlePipeline:
             self._log(f" -> SRT: {self.output_srt}")
             self._report_progress("write_srt", 50, "Using existing SRT")
 
-            self._log("[Step 2/2] Burning subtitles into video...")
             self.render_video()
 
             self._log("Done: burn-only job completed successfully.")
