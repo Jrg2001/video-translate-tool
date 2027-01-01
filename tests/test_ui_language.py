@@ -194,7 +194,7 @@ class InterfaceLanguageTests(unittest.TestCase):
                 app.text_input(key="output_dir").set_value(directory)
                 app.selectbox(key="source_language").set_value("ja")
                 app.selectbox(key="target_language").set_value("en")
-                self.segment(app, "ui_style_preset").set_value("Bilibili")
+                self.segment(app, "ui_style_preset").set_value("Thick Outline")
                 app.button(key="start_job").click().run()
                 self.assertFalse(app.exception)
                 result = dict(app.session_state.job_result)
@@ -258,9 +258,11 @@ class InterfaceLanguageTests(unittest.TestCase):
 
     def test_preview_follows_style_and_languages(self):
         app = self.new_app()
-        self.assertIn("--size:20;--margin:30;--outline:2;--fill:#FFFFFF", preview(app))
-        self.segment(app, "ui_style_preset").set_value("Classic Film").run()
-        self.assertIn("--margin:25;--outline:2;--fill:#FFFF00", preview(app))
+        self.assertIn("--size:20;--margin:30;", preview(app))
+        self.assertIn("--fill:#FFFFFF", preview(app))
+        self.segment(app, "ui_style_preset").set_value("Classic Yellow").run()
+        self.assertIn("--margin:25;", preview(app))
+        self.assertIn("--fill:#FFFF00", preview(app))
         app.slider(key="ui_font_size").set_value(30).run()
         self.assertIn("--size:30", preview(app))
         self.assertEqual(self.segment(app, "ui_style_preset").value, "Custom")
@@ -274,6 +276,27 @@ class InterfaceLanguageTests(unittest.TestCase):
         self.segment(app, "render_mode").set_value("soft").run()
         self.assertTrue(app.slider(key="ui_font_size").disabled)
         self.assertEqual(app.session_state.ui_font_size, 30)
+
+    def test_presets_set_the_whole_look_and_follow_orientation(self):
+        app = self.new_app()
+        self.assertEqual(self.segment(app, "ui_style_preset").options,
+                         ["自定义", "Netflix", "YouTube", "TikTok", "粗描边", "经典黄字"])
+        app.selectbox(key="ui_font_preset").set_value("SimHei").run()
+        self.segment(app, "ui_style_preset").set_value("YouTube").run()
+        self.assertIn("vt-box", preview(app))
+        self.assertEqual(app.color_picker(key="ui_outline_color").label, "底框")
+        self.segment(app, "ui_style_preset").set_value("TikTok").run()
+        self.assertIn("vt-outline vt-bold", preview(app))
+        self.assertIn("--size:20;--margin:30;", preview(app))
+        # A new orientation re-applies the preset instead of turning it into Custom.
+        self.segment(app, "ui_orientation").set_value("portrait").run()
+        self.assertIn("--size:15;--margin:100;", preview(app))
+        self.assertEqual(self.segment(app, "ui_style_preset").value, "TikTok")
+        # The font depends on the subtitle language, so presets leave it alone.
+        self.assertEqual(app.selectbox(key="ui_font_preset").value, "SimHei")
+        self.segment(app, "ui_effect").set_value("shadow").run()
+        self.assertIn("vt-shadow", preview(app))
+        self.assertEqual(self.segment(app, "ui_style_preset").value, "Custom")
 
     def test_stylesheet_is_not_stripped_by_the_html_sanitizer(self):
         # Streamlit drops a style element whose text looks like it contains a tag.

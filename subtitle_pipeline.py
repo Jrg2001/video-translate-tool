@@ -57,41 +57,48 @@ FONT_PRESETS = [
     ("Custom", None),
 ]
 
-# Style presets: each entry maps to the full set of SubtitleStyle parameters
-# plus a display hint used for the live preview.
+# FFmpeg silently substitutes a missing font. On Windows a missing Noto Sans CJK
+# becomes Microsoft JhengHei, which draws Simplified Chinese with Traditional
+# Chinese letterforms, so the default must be a font the system ships with.
+DEFAULT_FONT_NAME = "Microsoft YaHei" if os.name == "nt" else "Noto Sans CJK SC"
+
+# How text is separated from the picture; outline_colour colours all three.
+SUBTITLE_EFFECTS = ("outline", "shadow", "box")
+
+# Looks modelled on each platform's default captions, not official styles:
+# - Netflix: its Timed Text Style Guide asks for white sans-serif text; the
+#   player adds a drop shadow.
+# - YouTube: the web player's defaults are white on #080808 at 75% opacity.
+# - TikTok: bold white text with a thin dark outline. On portrait video it sits
+#   above the bottom 660 of 1920 px, which the app covers with its own controls.
+# Sizes and margins are in units of the 288-high canvas FFmpeg uses for SRT.
+# portrait_margin_v replaces margin_v on portrait video.
 STYLE_PRESETS: dict[str, dict] = {
     "Custom": {},
     "Netflix": {
-        "font_name": "Arial",
-        "font_size": 22,
-        "margin_v": 40,
-        "outline": 2,
-        "primary_colour": "&H00FFFFFF",
-        "outline_colour": "&H00000000",
+        "font_size": 20, "margin_v": 24, "portrait_margin_v": 80,
+        "effect": "shadow", "outline": 2, "bold": False,
+        "primary_colour": "&H00FFFFFF", "outline_colour": "&H00000000",
     },
     "YouTube": {
-        "font_name": "Noto Sans CJK SC",
-        "font_size": 20,
-        "margin_v": 35,
-        "outline": 1,
-        "primary_colour": "&H00FFFFFF",
-        "outline_colour": "&H00000000",
+        "font_size": 17, "margin_v": 16, "portrait_margin_v": 80,
+        "effect": "box", "outline": 2, "bold": False,
+        "primary_colour": "&H00FFFFFF", "outline_colour": "&H00080808",
     },
-    "Bilibili": {
-        "font_name": "Microsoft YaHei",
-        "font_size": 22,
-        "margin_v": 30,
-        "outline": 3,
-        "primary_colour": "&H00FFFFFF",
-        "outline_colour": "&H00000000",
+    "TikTok": {
+        "font_size": 20, "margin_v": 30, "portrait_margin_v": 100,
+        "effect": "outline", "outline": 1, "bold": True,
+        "primary_colour": "&H00FFFFFF", "outline_colour": "&H00000000",
     },
-    "Classic Film": {
-        "font_name": "Noto Sans CJK SC",
-        "font_size": 20,
-        "margin_v": 25,
-        "outline": 2,
-        "primary_colour": "&H0000FFFF",
-        "outline_colour": "&H00000000",
+    "Thick Outline": {
+        "font_size": 22, "margin_v": 30, "portrait_margin_v": 80,
+        "effect": "outline", "outline": 3, "bold": False,
+        "primary_colour": "&H00FFFFFF", "outline_colour": "&H00000000",
+    },
+    "Classic Yellow": {
+        "font_size": 20, "margin_v": 25, "portrait_margin_v": 80,
+        "effect": "outline", "outline": 2, "bold": False,
+        "primary_colour": "&H0000FFFF", "outline_colour": "&H00000000",
     },
 }
 
@@ -139,12 +146,15 @@ def hex_to_ass_colour(hex_color: str, default: str) -> str:
 
 @dataclass
 class SubtitleStyle:
-    font_name: str = "Noto Sans CJK SC"
+    font_name: str = DEFAULT_FONT_NAME
     font_size: int = 20
     margin_v: int = 30
     outline: int = 2
     primary_colour: str = "&H00FFFFFF"
     outline_colour: str = "&H00000000"
+    effect: str = "outline"
+    bold: bool = False
+    portrait: bool = False
 
 
 @dataclass
@@ -318,7 +328,7 @@ class SubtitlePipeline:
             return None
 
     def _sanitize_style(self, style: SubtitleStyle) -> SubtitleStyle:
-        font_name = style.font_name.strip() or "Microsoft YaHei"
+        font_name = style.font_name.strip() or DEFAULT_FONT_NAME
         font_size = min(max(int(style.font_size), 12), 40)
         margin_v = min(max(int(style.margin_v), 10), 2000)
         outline = min(max(int(style.outline), 0), 6)
@@ -339,6 +349,9 @@ class SubtitlePipeline:
             outline=outline,
             primary_colour=primary_colour.upper(),
             outline_colour=outline_colour.upper(),
+            effect=style.effect if style.effect in SUBTITLE_EFFECTS else "outline",
+            bold=bool(style.bold),
+            portrait=bool(style.portrait),
         )
 
     def _normalize_text(self, text: str) -> str:
@@ -1221,12 +1234,26 @@ class SubtitlePipeline:
 
     def _subtitle_style_string(self) -> str:
         style = self.config.style
+        colour = style.outline_colour[4:]  # BBGGRR, without the &HAA alpha prefix
+        effect = {
+            "outline": f"BorderStyle=1,OutlineColour=&H00{colour},Outline={style.outline},Shadow=0",
+            # A hairline keeps the lit edge readable on bright pictures.
+            "shadow": f"BorderStyle=1,OutlineColour=&H00{colour},Outline=0.4,BackColour=&H30{colour},Shadow=1.2",
+            # One box behind all lines, 75% opaque; here Shadow is the padding.
+            "box": f"BorderStyle=4,BackColour=&H40{colour},Outline=0,Shadow=2",
+        }[style.effect]
+        # FFmpeg assumes a 384x288 (4:3) canvas, which makes outlines uneven: on
+        # portrait video they come out thin at the sides and thick above and
+        # below. Matching the canvas to the frame shape keeps them even.
+        canvas_width = 162 if style.portrait else 512
+        side_margin = round(canvas_width * 0.03)
         return (
+            f"PlayResX={canvas_width},MarginL={side_margin},MarginR={side_margin},"
             f"FontName={style.font_name},"
             f"FontSize={style.font_size},"
+            f"Bold={int(style.bold)},"
             f"PrimaryColour={style.primary_colour},"
-            f"OutlineColour={style.outline_colour},"
-            f"Outline={style.outline},"
+            f"{effect},"
             f"MarginV={style.margin_v}"
         )
 

@@ -1,6 +1,7 @@
 import base64
 import html
 import json
+import math
 import os
 import re
 import subprocess
@@ -10,7 +11,7 @@ from pathlib import Path
 
 import streamlit as st
 
-from subtitle_pipeline import FONT_PRESETS, LANGUAGE_CONFIG, STYLE_PRESETS, SubtitleJobConfig, SubtitleStyle, hex_to_ass_colour, run_subtitle_job
+from subtitle_pipeline import DEFAULT_FONT_NAME, FONT_PRESETS, LANGUAGE_CONFIG, STYLE_PRESETS, SubtitleJobConfig, SubtitleStyle, hex_to_ass_colour, run_subtitle_job
 from ui_i18n import translate, translate_detail
 
 ASSETS_DIR = Path(__file__).resolve().parent / "assets"
@@ -33,11 +34,13 @@ DEFAULT_STATE = {
     "verbose": False,
     "ui_orientation": "landscape",
     "ui_style_preset": "Custom",
-    "ui_font_preset": "Noto Sans CJK SC",
+    "ui_font_preset": DEFAULT_FONT_NAME,
     "custom_font_name": "",
     "ui_font_size": 20,
     "ui_bottom_margin": 30,
+    "ui_effect": "outline",
     "ui_outline_width": 2,
+    "ui_bold": False,
     "ui_text_color": "#FFFFFF",
     "ui_outline_color": "#000000",
     "job_logs": [],
@@ -55,13 +58,14 @@ DEFAULT_STATE = {
 TRANSLATED_CHOICE_STATE_KEYS = (
     "job_mode", "input_source", "source_language", "target_language",
     "subtitle_mode", "render_mode", "ui_style_preset", "ui_font_preset",
-    "ui_orientation",
+    "ui_orientation", "ui_effect",
 )
 
 JOB_MODES = {"full": "Translate video", "burn_only": "Burn existing SRT"}
 INPUT_SOURCES = {"local_path": "Local path", "upload": "Upload"}
 SUBTITLE_MODES = {"single": "Single", "bilingual": "Bilingual"}
 RENDER_MODES = {"burned": "Burned", "soft": "Soft"}
+EFFECTS = {"outline": "Outline", "shadow": "Shadow", "box": "Box"}
 ORIENTATIONS = {"landscape": "Landscape 16:9", "portrait": "Portrait 9:16"}
 
 # (label, label when this step fails, start %, end %, relative width). The
@@ -130,14 +134,17 @@ def ass_to_hex(ass_color: str) -> str:
 
 
 def on_style_preset_change() -> None:
-    """Push preset values into session_state so all widgets reflect the new style."""
+    """Push preset values into session_state so all widgets reflect the new style.
+
+    The font is left alone: it depends on the subtitle language, not on the look.
+    """
     preset = STYLE_PRESETS.get(st.session_state.ui_style_preset)
     if not preset:
         return
-    st.session_state.ui_font_preset = preset["font_name"]
-    st.session_state.ui_font_size = int(preset["font_size"])
-    st.session_state.ui_bottom_margin = int(preset["margin_v"])
-    st.session_state.ui_outline_width = int(preset["outline"])
+    apply_layout(preset["font_size"], preset["margin_v"], preset["portrait_margin_v"])
+    st.session_state.ui_effect = preset["effect"]
+    st.session_state.ui_outline_width = preset["outline"]
+    st.session_state.ui_bold = preset["bold"]
     st.session_state.ui_text_color = ass_to_hex(preset["primary_colour"])
     st.session_state.ui_outline_color = ass_to_hex(preset["outline_colour"])
 
@@ -147,18 +154,25 @@ def mark_style_custom() -> None:
     st.session_state.ui_style_preset = "Custom"
 
 
-def apply_orientation_defaults() -> None:
+def apply_layout(font_size: int, margin: int, portrait_margin: int) -> None:
+    """Set size and margin for the current orientation; portrait frames fit fewer characters."""
     portrait = st.session_state.ui_orientation == "portrait"
-    st.session_state.ui_font_size = 15 if portrait else 20
-    st.session_state.ui_bottom_margin = 80 if portrait else 30
-    mark_style_custom()
+    st.session_state.ui_font_size = round(font_size * 0.75) if portrait else font_size
+    st.session_state.ui_bottom_margin = portrait_margin if portrait else margin
+
+
+def on_orientation_change() -> None:
+    if st.session_state.ui_style_preset == "Custom":
+        apply_layout(DEFAULT_STATE["ui_font_size"], DEFAULT_STATE["ui_bottom_margin"], 80)
+    else:
+        on_style_preset_change()
 
 
 def resolved_font_name() -> str:
     label = st.session_state.ui_font_preset
     if label == "Custom":
-        return st.session_state.custom_font_name.strip() or "Noto Sans CJK SC"
-    return dict(FONT_PRESETS).get(label) or "Noto Sans CJK SC"
+        return st.session_state.custom_font_name.strip() or DEFAULT_FONT_NAME
+    return dict(FONT_PRESETS).get(label) or DEFAULT_FONT_NAME
 
 
 def detect_video_orientation(local_path: str | None, uploaded_file) -> str | None:
@@ -219,7 +233,7 @@ def sync_detected_orientation(uploaded_file) -> None:
     state.detected_orientation = detect_video_orientation(local_path, uploaded_file) if video_key else None
     if state.detected_orientation and state.detected_orientation != state.ui_orientation:
         state.ui_orientation = state.detected_orientation
-        apply_orientation_defaults()
+        on_orientation_change()
 
 
 # ── Input validation and job request ──────────────────────────────────────
@@ -356,6 +370,9 @@ def build_job_config(request: dict) -> SubtitleJobConfig:
             outline=state.ui_outline_width,
             primary_colour=hex_to_ass_colour(state.ui_text_color, "&H00FFFFFF"),
             outline_colour=hex_to_ass_colour(state.ui_outline_color, "&H00000000"),
+            effect=state.ui_effect,
+            bold=state.ui_bold,
+            portrait=state.ui_orientation == "portrait",
         ),
     )
 
@@ -386,13 +403,24 @@ def preview_lines() -> list[str]:
     return [SAMPLE_LINES[target]]
 
 
+def outline_shadows(width: float) -> str:
+    """CSS text shadows forming a rounded outline; text strokes would get spiky corners."""
+    offsets = [
+        (radius * math.cos(math.tau * step / steps), radius * math.sin(math.tau * step / steps))
+        for radius, steps in ((width, 32), (width / 2, 16)) for step in range(steps)
+    ]
+    return ",".join(f"calc({x:.2f} * var(--u)) calc({y:.2f} * var(--u)) 0 var(--stroke)" for x, y in offsets)
+
+
 def preview_html(soft: bool) -> str:
     state = st.session_state
     if soft:  # the player decides; show a typical default
-        font, size, margin, outline, fill, stroke = "Noto Sans CJK SC", 18, 20, 1, "#FFFFFF", "#000000"
+        font, size, margin, outline, fill, stroke = DEFAULT_FONT_NAME, 18, 20, 1, "#FFFFFF", "#000000"
+        effect, bold = "outline", False
     else:
         font, size, margin = resolved_font_name(), state.ui_font_size, state.ui_bottom_margin
         outline, fill, stroke = state.ui_outline_width, state.ui_text_color, state.ui_outline_color
+        effect, bold = state.ui_effect, state.ui_bold
 
     spans = []
     for line in preview_lines():
@@ -404,8 +432,8 @@ def preview_html(soft: bool) -> str:
     css_font = re.sub(r"[^\w .\-]", "", font)  # free text from the custom font field
     return (
         f'<div class="vt-screen vt-{state.ui_orientation}"><div class="vt-backdrop"></div><div class="vt-frame">'
-        f'<div class="vt-subs" style="--u:calc(100cqh / {ASS_CANVAS_HEIGHT});--size:{size};--margin:{margin};'
-        f"--outline:{outline};--fill:{fill};--stroke:{stroke};--font:'{css_font}'\">{''.join(spans)}</div></div></div>"
+        f'<div class="vt-subs vt-{effect}{" vt-bold" if bold else ""}" style="--u:calc(100cqh / {ASS_CANVAS_HEIGHT});--size:{size};--margin:{margin};'
+        f"--outline:{outline_shadows(0.4 if effect == 'shadow' else outline)};--fill:{fill};--stroke:{stroke};--font:'{css_font}'\"><div>{''.join(spans)}</div></div></div></div>"
     )
 
 
@@ -670,7 +698,7 @@ with style_area:
                 else "Detected a landscape video"
             ))
         choice("Video orientation", ORIENTATIONS, "ui_orientation",
-               on_change=apply_orientation_defaults, label_visibility="collapsed")
+               on_change=on_orientation_change, label_visibility="collapsed")
 
     choice("Style preset", {name: name for name in STYLE_PRESETS}, "ui_style_preset",
            on_change=on_style_preset_change, disabled=style_locked, width="stretch", label_visibility="collapsed")
@@ -679,14 +707,15 @@ with style_area:
         font_labels = {label: t(label) for label, _ in FONT_PRESETS}
         font_preset = st.selectbox(
             t("Font"), list(font_labels), format_func=font_labels.get, key="ui_font_preset",
-            on_change=mark_style_custom, disabled=style_locked,
+            disabled=style_locked,
             help=t("Choose a font installed on this computer. FFmpeg substitutes another font when it is missing."),
         )
         st.slider(t("Size"), 12, 40, key="ui_font_size", on_change=mark_style_custom, disabled=style_locked)
         st.slider(t("Bottom margin"), 10, MAX_BOTTOM_MARGIN, key="ui_bottom_margin",
                   on_change=mark_style_custom, disabled=style_locked)
+        effect = choice("Effect", EFFECTS, "ui_effect", on_change=mark_style_custom, disabled=style_locked)
         st.color_picker(t("Text"), key="ui_text_color", on_change=mark_style_custom, disabled=style_locked)
-        st.color_picker(t("Outline"), key="ui_outline_color", on_change=mark_style_custom, disabled=style_locked)
+        st.color_picker(t(EFFECTS[effect]), key="ui_outline_color", on_change=mark_style_custom, disabled=style_locked)
         if font_preset == "Custom":
             st.text_input(t("Custom font name"), key="custom_font_name", disabled=style_locked)
         else:
