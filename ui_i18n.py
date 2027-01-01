@@ -94,6 +94,9 @@ ZH_CN = {
     "Job failed": "任务失败",
     "FFmpeg could not render the video.": "FFmpeg 没有成功生成视频。",
     "The subtitle file was saved. Check the log, then continue from Burn existing SRT without translating again.": "字幕文件已经生成。查看日志里的原因，处理后可以到“烧录已有字幕”里继续，不用重新翻译。",
+    "Finished work is saved. Start again to continue from here.": "已完成的部分已经保存，再次点击“开始处理”会接着做，不用从头来。",
+    "Changed the style or edited the SRT file? This replaces {name} without transcribing or translating again.": "改了样式或 SRT 字幕？点这里会替换 {name}，不用重新转写和翻译。",
+    "Burn again": "重新烧录",
     # Validation
     "Upload a video first.": "请先上传视频。",
     "Unsupported video format: {suffix}": "不支持的视频格式：{suffix}",
@@ -117,6 +120,14 @@ ZH_CN = {
     "Video output ready": "视频已生成",
     "Preparing burn-only job": "正在准备已有字幕烧录任务",
     "Using existing SRT": "正在使用已有 SRT 字幕",
+    "No speech was found in the video, so there is nothing to subtitle.": "视频里没有识别到语音，无法生成字幕。",
+    "The SRT file contains no subtitles.": "这个 SRT 文件里没有字幕内容。",
+    "The SRT file's text encoding is not supported. Save it as UTF-8 and try again.": "无法识别这个 SRT 文件的文字编码，请另存为 UTF-8 后重试。",
+    "The existing output video is open in another program. Close it and try again.": "原来的输出视频正被其他程序打开，请关闭后重试。",
+    "DeepSeek rejected the API key. Check DEEPSEEK_API_KEY in the .env file.": "DeepSeek 不接受当前的 API Key，请检查 .env 文件里的 DEEPSEEK_API_KEY。",
+    "The DeepSeek account has no balance left.": "DeepSeek 账户余额不足。",
+    "DeepSeek is limiting requests. Lower Parallel batches or try again later.": "DeepSeek 正在限流，请调低“翻译并发数”或稍后重试。",
+    "Could not reach DeepSeek. Check the network and try again.": "连接不上 DeepSeek，请检查网络后重试。",
     "Missing DEEPSEEK_API_KEY. Configure it in the local .env file.": "缺少 DEEPSEEK_API_KEY，请在本地 .env 文件中配置。",
 }
 
@@ -138,6 +149,7 @@ def translate_detail(message: str, language: str = "zh") -> str:
         (r"Batch (\d+)/(\d+)", lambda m: f"翻译批次 {m[1]}/{m[2]}"),
         (r"Target language: (.+)", lambda m: f"目标语言：{translate(m[1], language)}"),
         (r"Rendering video \((\d+)%\)", lambda m: f"正在生成视频（{m[1]}%）"),
+        (r"DeepSeek request failed: (.+)", lambda m: f"DeepSeek 请求失败：{m[1]}"),
         (r"SRT file not found: (.+)", lambda m: f"找不到 SRT 字幕文件：{m[1]}"),
     )
     for pattern, render in patterns:

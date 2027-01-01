@@ -1,9 +1,13 @@
+import codecs
+import collections
 import concurrent.futures
 import json
 import os
 import re
 import shutil
 import subprocess
+import tempfile
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import timedelta
@@ -11,11 +15,17 @@ from pathlib import Path
 from typing import Callable, Optional
 
 import budoux
-from faster_whisper import WhisperModel
+import openai
+from faster_whisper import WhisperModel, download_model
 from openai import OpenAI
+
+from job_cache import JobCache
 
 # Module-level singleton — avoids reloading the model on every call.
 _BUDOUX_ZH_PARSER = budoux.load_default_simplified_chinese_parser()
+
+# DeepSeek retires model names now and then; set DEEPSEEK_MODEL in .env to switch.
+DEFAULT_TRANSLATION_MODEL = "deepseek-flash"
 
 
 LANGUAGE_CONFIG = {
@@ -41,7 +51,7 @@ LANGUAGE_CONFIG = {
         "label": "Korean",
         "translation_prompt": "natural Korean",
         "subtitle_language_code": "kor",
-        "tokenizer": "char",
+        "tokenizer": "words",
     },
 }
 
@@ -116,7 +126,14 @@ WHISPER_LANGUAGE_MAP = {
 }
 
 
+_KEYS_FROM_ENV_FILE: set[str] = set()
+
+
 def load_env_file(env_path=".env"):
+    """Load .env before each job, so a replaced API key works without a restart.
+
+    Variables set outside the file (Docker, the shell) keep priority.
+    """
     if not os.path.exists(env_path):
         return
 
@@ -127,7 +144,40 @@ def load_env_file(env_path=".env"):
                 continue
 
             key, value = line.split("=", 1)
-            os.environ.setdefault(key.strip(), value.strip())
+            key = key.strip()
+            if key not in os.environ or key in _KEYS_FROM_ENV_FILE:
+                os.environ[key] = value.strip().strip("\"'")
+                _KEYS_FROM_ENV_FILE.add(key)
+
+
+def read_subtitle_text(path: str | Path) -> str:
+    """Read an SRT file saved as UTF-8, UTF-16 or GBK. FFmpeg itself only accepts UTF-8."""
+    data = Path(path).read_bytes()
+    is_utf16 = data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE))
+    for encoding in ("utf-16",) if is_utf16 else ("utf-8-sig", "gb18030"):
+        try:
+            text = data.decode(encoding)
+            break
+        except UnicodeDecodeError:
+            continue
+    else:
+        raise ValueError("The SRT file's text encoding is not supported. Save it as UTF-8 and try again.")
+    if "-->" not in text:
+        raise ValueError("The SRT file contains no subtitles.")
+    return text
+
+
+def describe_translation_error(error: BaseException) -> str:
+    """Explain the API problems a user can fix; keep the original text of any other."""
+    if isinstance(error, openai.AuthenticationError):
+        return "DeepSeek rejected the API key. Check DEEPSEEK_API_KEY in the .env file."
+    if isinstance(error, openai.APIStatusError) and error.status_code == 402:
+        return "The DeepSeek account has no balance left."
+    if isinstance(error, openai.RateLimitError):
+        return "DeepSeek is limiting requests. Lower Parallel batches or try again later."
+    if isinstance(error, openai.APIConnectionError):  # includes timeouts
+        return "Could not reach DeepSeek. Check the network and try again."
+    return f"DeepSeek request failed: {error}"
 
 
 def hex_to_ass_colour(hex_color: str, default: str) -> str:
@@ -171,6 +221,7 @@ class SubtitleJobConfig:
     ffmpeg_exe: str = "ffmpeg"
     model_size: str = "small"
     external_srt: Optional[str] = None
+    output_video: Optional[str] = None  # burn-only jobs: write (or replace) this file
     style: SubtitleStyle = field(default_factory=SubtitleStyle)
 
 
@@ -208,29 +259,29 @@ class SubtitlePipeline:
         )
         self.media_duration: Optional[float] = None
         self._last_reported_progress: float = -1.0
+        self._stop_translation = threading.Event()
 
         if not config.external_srt:
-            # Full pipeline: load Whisper model and DeepSeek client
+            # Full pipeline: translation needs a DeepSeek client
             api_key = os.getenv("DEEPSEEK_API_KEY")
             if not api_key:
                 raise ValueError("Missing DEEPSEEK_API_KEY. Configure it in the local .env file.")
             self.client = OpenAI(
                 api_key=api_key,
                 base_url="https://api.deepseek.com/v1",
+                timeout=90,
+                max_retries=3,
             )
-            try:
-                import ctranslate2
-                _device = "cuda" if ctranslate2.get_cuda_device_count() > 0 else "cpu"
-            except Exception:
-                _device = "cpu"
-            _compute_type = "float16" if _device == "cuda" else "int8"
-            self.whisper_model = WhisperModel(config.model_size, device=_device, compute_type=_compute_type)
         else:
             # Burn-only mode: transcription and translation are skipped entirely
             self.client = None
-            self.whisper_model = None
+        self.whisper_model = None  # loaded when there is something to transcribe
         self.config.style = self._sanitize_style(config.style)
         self.input_path = Path(config.input_video).resolve()
+        self.cache = (
+            None if config.external_srt
+            else JobCache(self.input_path, config.model_size, config.source_language)
+        )
         self.output_video: Optional[str] = None
         self.output_srt: Optional[str] = None
 
@@ -241,11 +292,34 @@ class SubtitlePipeline:
         if self.log_hook:
             self.log_hook(stamped)
 
-    def _report_progress(self, stage: str, percent: float, detail: str = ""):
+    def _load_whisper(self) -> WhisperModel:
+        try:
+            import ctranslate2
+            device = "cuda" if ctranslate2.get_cuda_device_count() > 0 else "cpu"
+        except Exception:
+            device = "cpu"
+        compute_type = "float16" if device == "cuda" else "int8"
+        return WhisperModel(self._find_whisper_model(), device=device, compute_type=compute_type)
+
+    def _find_whisper_model(self) -> str:
+        """Return the model's folder, downloading it to WHISPER_MODEL_DIR if that is set."""
+        size = self.config.model_size
+        folder = os.getenv("WHISPER_MODEL_DIR") or None
+        for cache_dir in dict.fromkeys((folder, None)):  # None is Hugging Face's default folder
+            try:
+                path = download_model(size, local_files_only=True, cache_dir=cache_dir)
+            except Exception:  # not downloaded yet
+                continue
+            if Path(path, "model.bin").exists():
+                return path
+        self._log(f" -> Downloading the Whisper {size} model" + (f" to {folder}" if folder else ""))
+        return download_model(size, cache_dir=folder)
+
+    def _report_progress(self, stage: str, percent: float, detail: str = "", force: bool = False):
         clamped_percent = max(0.0, min(100.0, float(percent)))
         if (
             self.progress_hook
-            and (clamped_percent >= 100.0 or self._last_reported_progress < 0 or abs(clamped_percent - self._last_reported_progress) >= 0.5)
+            and (force or clamped_percent >= 100.0 or self._last_reported_progress < 0 or abs(clamped_percent - self._last_reported_progress) >= 0.5)
         ):
             self.progress_hook(
                 {
@@ -255,6 +329,11 @@ class SubtitlePipeline:
                 }
             )
             self._last_reported_progress = clamped_percent
+
+    def _report_failure(self, error: Exception) -> None:
+        # Forced: the percentage has not changed, which would otherwise be skipped.
+        self._report_progress("failed", self._last_reported_progress, str(error), force=True)
+        self._log(f"Failed: {error}")
 
     def _build_output_video_path(self) -> str:
         output_dir = self._resolve_output_dir()
@@ -319,7 +398,8 @@ class SubtitlePipeline:
                     str(self.input_path),
                 ],
                 capture_output=True,
-                text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=True,
             )
             duration = float(result.stdout.strip())
@@ -440,12 +520,6 @@ class SubtitlePipeline:
         language_profile = self._get_language_config(self.config.target_language)
         return language_profile.get("subtitle_language_code", "und")
 
-    def _summarize_text(self, text: str, max_length: int = 50) -> str:
-        normalized = self._normalize_text(text)
-        if len(normalized) <= max_length:
-            return normalized
-        return normalized[: max_length - 3] + "..."
-
     def _tokenize_target_text(self, text: str) -> list[str]:
         language_profile = self._get_language_config(self.config.target_language)
         tokenizer = language_profile["tokenizer"]
@@ -453,9 +527,14 @@ class SubtitlePipeline:
         if tokenizer == "budoux":
             # Returns display-appropriate phrase chunks, not individual chars/words.
             return _BUDOUX_ZH_PARSER.parse(text)
-        if tokenizer == "whitespace":
-            return [token for token in text.split() if token]
+        if tokenizer in ("whitespace", "words"):
+            return text.split()
         return [char for char in text if not char.isspace()]
+
+    def _word_separator(self, language_code: Optional[str]) -> str:
+        """Chinese and Japanese are written without spaces between words."""
+        tokenizer = self._get_language_config(language_code)["tokenizer"] if language_code in LANGUAGE_CONFIG else ""
+        return "" if tokenizer in ("budoux", "char") else " "
 
     def _join_source_words(self, words: list[str]) -> str:
         joined = " ".join(word for word in words if word)
@@ -470,6 +549,8 @@ class SubtitlePipeline:
             return self._split_english_tokens(tokens)
         if tokenizer == "budoux":
             return self._group_budoux_phrases(tokens, max_chars=20)
+        if tokenizer == "words":
+            return self._group_character_tokens(tokens, target_chars=18, max_chars=24, separator=" ")
         if tokenizer == "char":
             return self._group_character_tokens(tokens, target_chars=18, max_chars=24)
         return self._group_character_tokens(tokens, target_chars=14, max_chars=18)
@@ -583,6 +664,7 @@ class SubtitlePipeline:
 
             if best_break is None:
                 best_break = min(start + target_words, len(tokens) - 1)
+            best_break = max(best_break, start + 1)  # a long URL may be the only token left
 
             chunks.append(" ".join(tokens[start:best_break]))
             start = best_break
@@ -677,33 +759,29 @@ class SubtitlePipeline:
 
         return self._merge_short_chunks(chunks, min_length=4, separator="")
 
-    def _group_character_tokens(self, tokens: list[str], target_chars: int, max_chars: int) -> list[str]:
+    def _group_character_tokens(
+        self, tokens: list[str], target_chars: int, max_chars: int, separator: str = "",
+    ) -> list[str]:
         chunks: list[str] = []
-        current_tokens: list[str] = []
-        current_length = 0
-        punctuation_tokens = {"，", "。", "！", "？", "；", "：", "、", ",", ".", "!", "?", ";", ":"}
+        current = ""
+        punctuation = "，。！？；：、,.!?;:"  # never starts a line
 
         for token in tokens:
-            token_length = len(token)
-
-            if current_tokens and current_length + token_length > max_chars:
-                chunks.append("".join(current_tokens))
-                current_tokens = [token]
-                current_length = token_length
+            extended = f"{current}{separator}{token}" if current else token
+            if current and len(extended) > max_chars and token not in punctuation:
+                chunks.append(current)
+                current = token
                 continue
 
-            current_tokens.append(token)
-            current_length += token_length
+            current = extended
+            if len(current) >= target_chars and token[-1] in punctuation:
+                chunks.append(current)
+                current = ""
 
-            if current_length >= target_chars and token in punctuation_tokens:
-                chunks.append("".join(current_tokens))
-                current_tokens = []
-                current_length = 0
+        if current:
+            chunks.append(current)
 
-        if current_tokens:
-            chunks.append("".join(current_tokens))
-
-        return self._merge_short_chunks(chunks, min_length=4, separator="")
+        return self._merge_short_chunks(chunks, min_length=4, separator=separator)
 
     def _merge_short_chunks(self, chunks: list[str], min_length: int, separator: str) -> list[str]:
         merged_chunks: list[str] = []
@@ -750,7 +828,7 @@ class SubtitlePipeline:
         if len(chunk_texts) == 1:
             return [(segment_start, segment_end)]
 
-        if not words:
+        if len(words) < len(chunk_texts):  # too few word times: share the segment by text length
             total_chars = sum(len(text) for text in chunk_texts)
             current_start = segment_start
             ranges: list[tuple[float, float]] = []
@@ -799,6 +877,32 @@ class SubtitlePipeline:
     def transcribe(self) -> list[dict]:
         self._log("[Step 1/4] Transcribing audio with Whisper...")
         self._report_progress("transcribe", 5, "Loading Whisper and transcribing audio")
+        segments, language = self.cache.segments, self.cache.language
+        if segments:
+            self._log(" -> Using the transcription saved by an earlier run of this video")
+        else:
+            segments, language = self._run_whisper()
+            self.cache.save_transcription(segments, language)
+
+        self.detected_source_language = self._normalize_language_code(language)
+        if self.detected_source_language:
+            label = self._get_language_config(self.detected_source_language)["label"]
+            self._log(f" -> Detected source language: {label} ({self.detected_source_language})")
+        else:
+            self._log(" -> Source language detection unavailable")
+
+        self.effective_source_language = self._resolve_effective_source_language()
+        self.effective_subtitle_mode = self._resolve_effective_subtitle_mode()
+        self.output_video = self._build_output_video_path()
+        self.output_srt = self._build_output_srt_path()
+
+        if segments:
+            self.media_duration = max(seg["end"] for seg in segments) or None
+        self._report_progress("transcribe", 25, f"{len(segments)} segments")
+        self._log(f" -> Transcription complete: {len(segments)} segments")
+        return segments
+
+    def _run_whisper(self) -> tuple[list[dict], str]:
         transcribe_kwargs: dict = {
             "word_timestamps": True,
         }
@@ -810,6 +914,8 @@ class SubtitlePipeline:
             self._log(" -> Whisper source language mode: auto detect")
 
         # faster-whisper returns a lazy generator + info object (not a dict)
+        if self.whisper_model is None:
+            self.whisper_model = self._load_whisper()
         segments_iter, info = self.whisper_model.transcribe(str(self.input_path), **transcribe_kwargs)
 
         # Materialise the generator and convert objects -> dicts so the rest
@@ -831,23 +937,7 @@ class SubtitlePipeline:
                 done = min(seg.end / info.duration, 1.0)
                 self._report_progress("transcribe", 5 + 20 * done, f"{len(segments)} segments")
 
-        self.detected_source_language = self._normalize_language_code(info.language)
-        if self.detected_source_language:
-            label = self._get_language_config(self.detected_source_language)["label"]
-            self._log(f" -> Detected source language: {label} ({self.detected_source_language})")
-        else:
-            self._log(" -> Source language detection unavailable")
-
-        self.effective_source_language = self._resolve_effective_source_language()
-        self.effective_subtitle_mode = self._resolve_effective_subtitle_mode()
-        self.output_video = self._build_output_video_path()
-        self.output_srt = self._build_output_srt_path()
-
-        if segments:
-            self.media_duration = max(seg["end"] for seg in segments) or None
-        self._report_progress("transcribe", 25, f"{len(segments)} segments")
-        self._log(f" -> Transcription complete: {len(segments)} segments")
-        return segments
+        return segments, info.language
 
     def _parse_batch_translation(self, content: str) -> list:
         cleaned = content.strip()
@@ -864,92 +954,79 @@ class SubtitlePipeline:
             raise ValueError("Batch translation format error: result is not a JSON array.")
         return parsed
 
+    def _ask_model(self, system_prompt: str, text: str) -> str:
+        if self._stop_translation.is_set():
+            raise RuntimeError("Translation stopped")
+        response = self.client.chat.completions.create(
+            model=os.getenv("DEEPSEEK_MODEL") or DEFAULT_TRANSLATION_MODEL,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": text},
+            ],
+            temperature=0.3,
+            # On by default; it is slower, costs more and ignores the temperature.
+            extra_body={"thinking": {"type": "disabled"}},
+        )
+        content = (response.choices[0].message.content or "").strip()
+        if not content:
+            raise ValueError("DeepSeek returned an empty reply.")
+        return content
+
     def _translate_single(self, text: str) -> str:
-        response = self.client.chat.completions.create(
-            model="deepseek-chat",
-            messages=[
-                {
-                    "role": "system",
-                    "content": self._build_translation_prompt(),
-                },
-                {"role": "user", "content": text.strip()},
-            ],
-            temperature=0.3,
-        )
-        return response.choices[0].message.content.strip()
+        return self._ask_model(self._build_translation_prompt(), text.strip())
 
-    def _translate_batch(self, batch_segments: list[dict]) -> dict:
-        batch_items = [
-            {"id": index, "text": segment["text"].strip()}
-            for index, segment in enumerate(batch_segments)
-        ]
-        payload = json.dumps(batch_items, ensure_ascii=False)
-        language_profile = self._get_language_config(self.config.target_language)
+    def _match_translations(self, content: str, count: int) -> dict[int, str]:
+        """Map item numbers (from 1) to translations, leaving out anything ambiguous.
 
-        response = self.client.chat.completions.create(
-            model="deepseek-chat",
-            messages=[
-                {
-                    "role": "system",
-                    "content": (
-                        "You are a video subtitle translator. "
-                        f"Translate each JSON object item into {language_profile['translation_prompt']}. "
-                        "Each object contains id and text. "
-                        "Return a JSON object array with id and translation for every item. "
-                        "Do not omit items. Do not return Markdown, code fences, or explanations."
-                    ),
-                },
-                {"role": "user", "content": payload},
-            ],
-            temperature=0.3,
-        )
-        raw_content = response.choices[0].message.content
-        try:
-            parsed_items = self._parse_batch_translation(raw_content)
-        except (json.JSONDecodeError, ValueError) as exc:
-            self._log(f" -> Batch translation parse failed ({exc}), falling back to single translation")
-            translations = [self._translate_single(seg["text"]) for seg in batch_segments]
-            return {"translations": translations, "missing_ids": []}
-
-        # Strategy 1: if the returned array length matches exactly, map by position (order-based).
-        # This avoids failures caused by the API returning 1-indexed ids instead of 0-indexed.
-        valid_items = [
-            item for item in parsed_items
-            if isinstance(item, dict) and isinstance(item.get("translation"), str)
-        ]
-        if len(valid_items) == len(batch_segments):
-            translations = [item["translation"].strip() for item in valid_items]
-            return {"translations": translations, "missing_ids": []}
-
-        # Strategy 2: fall back to id-based lookup, tolerating off-by-one id offsets.
-        translation_map = {}
-        id_offset = 0
-        for item in parsed_items:
+        Matching by position instead would silently attach translations to the wrong
+        lines whenever the model reorders, drops or repeats an item.
+        """
+        matched: dict[int, str] = {}
+        repeated: set[int] = set()
+        for item in self._parse_batch_translation(content):
             if not isinstance(item, dict):
                 continue
-            item_id = item.get("id")
-            translation = item.get("translation")
-            if isinstance(item_id, int) and isinstance(translation, str):
-                translation_map[item_id] = translation.strip()
+            number, translation = str(item.get("id")), item.get("translation")
+            if not number.isdecimal() or not 1 <= int(number) <= count:
+                continue
+            # A lone "." means the model moved this item's words into a neighbour.
+            if not isinstance(translation, str) or not re.search(r"\w", translation):
+                continue
+            if int(number) in matched:
+                repeated.add(int(number))
+            matched[int(number)] = translation.strip()
+        return {number: text for number, text in matched.items() if number not in repeated}
 
-        # Detect if the API returned 1-indexed ids when we sent 0-indexed.
-        if translation_map and 0 not in translation_map and 1 in translation_map:
-            id_offset = 1
+    def _translate_batch(self, batch_segments: list[dict]) -> tuple[list[str], list[str]]:
+        """Return the translations and log notes; runs in a worker, which must not touch the UI."""
+        texts = [segment["text"].strip() for segment in batch_segments]
+        language_profile = self._get_language_config(self.config.target_language)
+        system_prompt = (
+            "You are a video subtitle translator. "
+            f"Translate the text of each item into {language_profile['translation_prompt']}. "
+            "Return only a JSON array with one object per item, holding its id and the translation: "
+            '[{"id": 1, "translation": "..."}]. '
+            "Items are consecutive subtitles and may stop in the middle of a sentence: use the others as context, "
+            "but keep the words of each item in its own translation. "
+            "Do not omit, merge or split items. Do not return Markdown, code fences, or explanations."
+        )
+        payload = json.dumps(
+            [{"id": number, "text": text} for number, text in enumerate(texts, start=1)], ensure_ascii=False,
+        )
+        notes = []
+        try:
+            matched = self._match_translations(self._ask_model(system_prompt, payload), len(texts))
+        except (ValueError, openai.BadRequestError) as exc:
+            notes.append(f"unusable reply ({exc})")
+            matched = {}
 
-        translations = []
-        missing_ids = []
-        for index, segment in enumerate(batch_segments):
-            translated_text = translation_map.get(index + id_offset)
-            if translated_text is not None:
-                translations.append(translated_text)
-            else:
-                missing_ids.append(index)
-                translations.append(None)
-
-        for index in missing_ids:
-            translations[index] = self._translate_single(batch_segments[index]["text"])
-
-        return {"translations": translations, "missing_ids": missing_ids}
+        missing = [number for number in range(1, len(texts) + 1) if number not in matched]
+        if missing:
+            notes.append(f"{len(missing)} item(s) translated one by one")
+        for number in missing:
+            text = texts[number - 1]
+            matched[number] = self._translate_single(text) if text else ""
+        return [matched[number] for number in range(1, len(texts) + 1)], notes
 
     def translate(self, segments: list[dict]) -> list[dict]:
         language_label = self._get_language_config(self.config.target_language)["label"]
@@ -979,81 +1056,87 @@ class SubtitlePipeline:
             self._report_progress("translate", 55, "No segments")
             return []
 
-        total_batches = (total_segments + self.config.batch_size - 1) // self.config.batch_size
-
-        # Build all batches upfront so we can submit them concurrently.
-        batches: list[tuple[int, int, list[dict]]] = [
-            (batch_index, start, segments[start:start + self.config.batch_size])
-            for batch_index, start in enumerate(range(0, total_segments, self.config.batch_size), start=1)
-        ]
-
-        # Log all batch starts before launching (keeps the log readable).
-        workers = min(self.config.translation_workers, total_batches)
-        self._log(f" -> {total_batches} batch(es), {workers} concurrent worker(s)")
-        for batch_index, start, batch_segs in batches:
-            self._log(
-                f" -> Batch {batch_index}/{total_batches}: segments {start + 1}-{start + len(batch_segs)}"
-                f" ({len(batch_segs)} items)"
-            )
-
-        # Submit all batches concurrently and collect results keyed by batch_index.
-        batch_results: dict[int, tuple[int, list[dict], dict]] = {}
-        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
-            future_to_meta = {
-                executor.submit(self._translate_batch, batch_segs): (batch_index, start, batch_segs)
-                for batch_index, start, batch_segs in batches
-            }
-            for future in concurrent.futures.as_completed(future_to_meta):
-                batch_index, start, batch_segs = future_to_meta[future]
-                try:
-                    batch_results[batch_index] = (start, batch_segs, future.result())
-                except Exception as exc:
-                    self._log(f" -> Batch {batch_index} raised an exception ({exc}), falling back to single translation")
-                    translations = [self._translate_single(seg["text"]) for seg in batch_segs]
-                    batch_results[batch_index] = (start, batch_segs, {"translations": translations, "missing_ids": []})
-
-        # Assemble translated_segments in original order and emit per-batch logs.
-        translated_segments: list[dict] = []
-        for batch_index in sorted(batch_results):
-            start, batch_segs, batch_result = batch_results[batch_index]
-            translations = batch_result["translations"]
-            missing_ids = batch_result["missing_ids"]
-
-            if missing_ids:
-                missing_sentence_numbers = [start + mid + 1 for mid in missing_ids]
-                self._log(
-                    f" -> Batch {batch_index} missed {len(missing_ids)} items, fallback to single translation"
-                    f" for segments {', '.join(str(n) for n in missing_sentence_numbers)}"
-                )
-                for mid, sentence_number in zip(missing_ids, missing_sentence_numbers):
-                    original_text = batch_segs[mid]["text"]
-                    summary = original_text.strip() if self.config.verbose else self._summarize_text(original_text)
-                    self._log(f" -> Fallback segment {sentence_number}: {summary}")
-
-            for segment, translated_text in zip(batch_segs, translations):
-                translated_segments.append(
-                    {
-                        "start": segment["start"],
-                        "end": segment["end"],
-                        "source_text": self._normalize_text(segment["text"]),
-                        "translated_text": self._normalize_text(translated_text),
-                        "words": segment.get("words", []),
-                    }
-                )
-
-            self._log(
-                f" -> Batch {batch_index}/{total_batches} complete,"
-                f" processed {len(translated_segments)}/{total_segments} segments"
-            )
-            translate_percent = 25 + (30 * batch_index / total_batches)
-            self._report_progress("translate", translate_percent, f"Batch {batch_index}/{total_batches}")
-
-            if self.config.verbose:
-                for segment, translated_text in zip(batch_segs, translations):
-                    self._log(f'    {segment["text"]} >>> {translated_text}')
+        target = self.config.target_language
+        translations = {
+            index: text for index, text in self.cache.translations(target).items() if index < total_segments
+        }
+        if translations:
+            self._log(f" -> Continuing: {len(translations)} of {total_segments} segments were already translated")
+        pending = [index for index in range(total_segments) if index not in translations]
+        size = self.config.batch_size
+        batches = [pending[start:start + size] for start in range(0, len(pending), size)]
+        if batches:
+            self._translate_pending(segments, batches, translations)
 
         self._report_progress("translate", 55, "Translation complete")
-        return translated_segments
+        return [
+            {
+                "start": segment["start"],
+                "end": segment["end"],
+                "source_text": self._normalize_text(segment["text"]),
+                "translated_text": self._normalize_text(translations[index]),
+                "words": segment.get("words", []),
+            }
+            for index, segment in enumerate(segments)
+        ]
+
+    def _translate_pending(
+        self, segments: list[dict], batches: list[list[int]], translations: dict[int, str],
+    ) -> None:
+        """Translate batches of segment indexes concurrently, saving each one as it arrives."""
+        workers = min(self.config.translation_workers, len(batches))
+        self._log(f" -> {len(batches)} batch(es), {workers} concurrent worker(s)")
+
+        def report(force: bool = False) -> None:
+            percent = 25 + 30 * len(translations) / len(segments)
+            self._report_progress("translate", percent, f"Batch {finished_batches}/{len(batches)}", force)
+
+        finished_batches = 0
+        error: Optional[BaseException] = None
+        self._stop_translation.clear()
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
+        futures = {
+            executor.submit(self._translate_batch, [segments[index] for index in batch]): batch
+            for batch in batches
+        }
+        try:
+            waiting = set(futures)
+            while waiting:
+                finished, waiting = concurrent.futures.wait(
+                    waiting, timeout=0.5, return_when=concurrent.futures.FIRST_COMPLETED,
+                )
+                for future in finished:
+                    if future.exception():
+                        # Send nothing more, but keep what the requests under way return.
+                        error = error or future.exception()
+                        self._stop_translation.set()
+                        waiting = {other for other in waiting if not other.cancel()}
+                        continue
+                    batch = futures[future]
+                    texts, notes = future.result()
+                    translations.update(zip(batch, texts))
+                    self.cache.save_translations(self.config.target_language, translations)
+                    finished_batches += 1
+                    self._log(
+                        f" -> Batch {finished_batches}/{len(batches)} complete,"
+                        f" {len(translations)}/{len(segments)} segments translated"
+                    )
+                    for note in notes:
+                        self._log(f"    {note}")
+                    if self.config.verbose:
+                        for index, text in zip(batch, texts):
+                            self._log(f'    {segments[index]["text"]} >>> {text}')
+                report(force=True)  # also gives the UI a chance to stop the job while requests run
+        finally:
+            self._stop_translation.set()
+            executor.shutdown(wait=False, cancel_futures=True)
+            # Replies that arrived just as the job was stopped are paid for, so keep them too.
+            for future, batch in futures.items():
+                if future.done() and not future.cancelled() and not future.exception():
+                    translations.update(zip(batch, future.result()[0]))
+            self.cache.save_translations(self.config.target_language, translations)
+        if error:
+            raise RuntimeError(describe_translation_error(error)) from error
 
     def _split_translated_segment(self, segment: dict) -> list[dict]:
         translated_text = self._normalize_text(segment["translated_text"])
@@ -1104,29 +1187,20 @@ class SubtitlePipeline:
             ]
 
         time_ranges = self._assign_chunk_timestamps(segment, translated_chunk_texts)
-        words = segment.get("words") or []
+        # Whisper's words carry their own leading spaces, so joining them as they are
+        # is right for languages with and without spaces.
+        source_tokens = [word["word"] for word in segment.get("words") or [] if word.get("word", "").strip()]
+        join = "".join
+        if not source_tokens:
+            source_tokens, join = source_text.split(), self._join_source_words
 
-        if words:
-            source_tokens = [
-                self._normalize_text(word.get("word", ""))
-                for word in words
-                if self._normalize_text(word.get("word", ""))
-            ]
-            boundaries = self._compute_word_boundaries(len(source_tokens), translated_chunk_texts)
-            source_chunk_texts = []
-            for index in range(len(translated_chunk_texts)):
-                chunk_words = source_tokens[boundaries[index]:boundaries[index + 1]]
-                source_chunk_texts.append(self._join_source_words(chunk_words) or source_text)
+        if len(source_tokens) < len(translated_chunk_texts):
+            source_chunk_texts = [source_text] * len(translated_chunk_texts)
         else:
-            source_words = source_text.split()
-            if source_words:
-                boundaries = self._compute_word_boundaries(len(source_words), translated_chunk_texts)
-                source_chunk_texts = []
-                for index in range(len(translated_chunk_texts)):
-                    chunk_words = source_words[boundaries[index]:boundaries[index + 1]]
-                    source_chunk_texts.append(self._join_source_words(chunk_words) or source_text)
-            else:
-                source_chunk_texts = [source_text] * len(translated_chunk_texts)
+            boundaries = self._compute_word_boundaries(len(source_tokens), translated_chunk_texts)
+            source_chunk_texts = [
+                join(source_tokens[start:end]) for start, end in zip(boundaries, boundaries[1:])
+            ]
 
         bilingual_chunks = []
         for source_chunk_text, translated_chunk_text, (start_time, end_time) in zip(
@@ -1151,20 +1225,8 @@ class SubtitlePipeline:
         if len(chunks) <= 1:
             return chunks
 
-        # CJK languages do not use spaces between words; joining with a space
-        # produces "今天 下雨" style corruption.  Use an empty separator instead.
-        target_profile = self._get_language_config(self.config.target_language)
-        target_sep = "" if target_profile["tokenizer"] != "whitespace" else " "
-
-        # Apply the same logic to the source side: the source language is not
-        # always English — a Japanese or Chinese source video needs no space either.
-        source_lang = self.effective_source_language or "en"
-        source_profile = (
-            self._get_language_config(source_lang)
-            if source_lang in LANGUAGE_CONFIG
-            else {"tokenizer": "whitespace"}
-        )
-        source_sep = "" if source_profile["tokenizer"] != "whitespace" else " "
+        target_sep = self._word_separator(self.config.target_language)
+        source_sep = self._word_separator(self.effective_source_language)
 
         result = [chunks[0]]
         for chunk in chunks[1:]:
@@ -1172,10 +1234,13 @@ class SubtitlePipeline:
             if duration < min_duration:
                 prev = result[-1]
                 if self._is_effective_bilingual():
+                    source_text = prev["source_text"]
+                    if chunk["source_text"] != source_text:  # a short source line is shown with every chunk
+                        source_text = (source_text + source_sep + chunk["source_text"]).strip()
                     result[-1] = {
                         "start": prev["start"],
                         "end": chunk["end"],
-                        "source_text": (prev["source_text"] + source_sep + chunk["source_text"]).strip(),
+                        "source_text": source_text,
                         "translated_text": (prev["translated_text"] + target_sep + chunk["translated_text"]).strip(),
                     }
                 else:
@@ -1204,20 +1269,33 @@ class SubtitlePipeline:
     def write_srt(self, subtitle_chunks: list[dict]) -> str:
         self._log("[Step 3/4] Writing subtitle file...")
         self._report_progress("write_srt", 55, "Writing subtitle file")
-        with open(self.output_srt, "w", encoding="utf-8") as subtitle_file:
-            for index, chunk in enumerate(subtitle_chunks, start=1):
-                if self._is_effective_bilingual():
-                    text = f'{chunk["source_text"]}\n{chunk["translated_text"]}'
-                else:
-                    text = chunk["text"]
+        entries = []
+        for index, chunk in enumerate(subtitle_chunks, start=1):
+            if self._is_effective_bilingual():
+                text = f'{chunk["source_text"]}\n{chunk["translated_text"]}'
+            else:
+                text = chunk["text"]
+            start, end = self._format_timestamp(chunk["start"]), self._format_timestamp(chunk["end"])
+            entries.append(f"{index}\n{start} --> {end}\n{text}\n\n")
+        content = "".join(entries)
 
-                subtitle_file.write(f"{index}\n")
-                subtitle_file.write(f'{self._format_timestamp(chunk["start"])} --> {self._format_timestamp(chunk["end"])}\n')
-                subtitle_file.write(f"{text}\n\n")
+        self._keep_previous_srt(content)
+        Path(self.output_srt).write_text(content, encoding="utf-8")
 
         self._log(f" -> Subtitle file written: {self.output_srt}")
         self._report_progress("write_srt", 60, "Subtitle file ready")
         return self.output_srt
+
+    def _keep_previous_srt(self, new_content: str) -> None:
+        """Rename an existing, different SRT file: it may hold corrections made by hand."""
+        path = Path(self.output_srt)
+        if not path.exists() or path.read_text(encoding="utf-8", errors="replace") == new_content:
+            return
+        number = 1
+        while (backup := path.with_name(f"{path.stem}_backup{number}.srt")).exists():
+            number += 1
+        path.rename(backup)
+        self._log(f" -> Kept the previous subtitle file as {backup.name}")
 
     def _probe_nvenc_available(self) -> bool:
         """Return True if the local FFmpeg build includes the h264_nvenc encoder."""
@@ -1225,7 +1303,8 @@ class SubtitlePipeline:
             result = subprocess.run(
                 [self.config.ffmpeg_exe, "-hide_banner", "-encoders"],
                 capture_output=True,
-                text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=5,
             )
             return "h264_nvenc" in result.stdout
@@ -1258,74 +1337,106 @@ class SubtitlePipeline:
         )
 
     def render_video(self) -> str:
+        output = Path(self.output_video)
+        subtitles = read_subtitle_text(self.output_srt)
+        if output.exists():
+            try:
+                output.open("r+b").close()
+            except PermissionError:
+                raise RuntimeError(
+                    "The existing output video is open in another program. Close it and try again."
+                ) from None
         if not self.media_duration:
             self.media_duration = self._probe_media_duration()
+
+        # Finish the file before giving it its real name, so stopping or failing
+        # neither leaves half a video behind nor damages an earlier one.
+        partial = output.with_name(f"{output.stem}.part{output.suffix}")
+        try:
+            with tempfile.TemporaryDirectory(prefix="video_translate_", ignore_cleanup_errors=True) as folder:
+                Path(folder, "subtitles.srt").write_bytes(subtitles.encode("utf-8"))
+                self._run_ffmpeg(self._render_command(partial), folder)
+            os.replace(partial, output)
+        finally:
+            partial.unlink(missing_ok=True)
+        self._log(f" -> Video output ready: {self.output_video}")
+        self._report_progress("done", 100, "Video output ready")
+        return self.output_video
+
+    def _render_command(self, output: Path) -> list[str]:
+        """Build the FFmpeg command; it reads subtitles.srt from its working folder.
+
+        A fixed relative name needs no escaping inside the filter, whatever
+        characters the user's own file names contain.
+        """
+        command = [
+            self.config.ffmpeg_exe,
+            "-loglevel", "warning",
+            "-progress", "pipe:2",
+            "-nostats",
+            "-y",
+            "-i", str(self.input_path),
+        ]
         if self.config.render_mode == "soft":
             self._log("[Step 4/4] Muxing soft subtitles into video...")
-            command = [
-                self.config.ffmpeg_exe,
-                "-loglevel", "warning",
-                "-progress", "pipe:2",
-                "-nostats",
-                "-y",
-                "-i", str(self.input_path),
-                "-i", self.output_srt,
+            return [
+                *command,
+                "-i", "subtitles.srt",
+                # Without -map, FFmpeg may pick a subtitle track of the original video.
+                "-map", "0:V:0", "-map", "0:a?", "-map", "1:s:0",
                 "-c", "copy",
                 "-c:s", "srt",
                 "-metadata:s:s:0", f"language={self._get_soft_subtitle_language_code()}",
-                self.output_video,
-            ]
-        else:
-            self._log("[Step 4/4] Burning subtitles into video...")
-            subtitle_path = os.path.abspath(self.output_srt).replace("\\", "/").replace(":", "\\:")
-            subtitle_filter = (
-                f"subtitles='{subtitle_path}':force_style='{self._subtitle_style_string()}'"
-            )
-            use_nvenc = self._probe_nvenc_available()
-            if use_nvenc:
-                self._log(" -> Encoder: h264_nvenc (GPU)")
-                encoder_args = [
-                    "-c:v", "h264_nvenc",
-                    "-preset", "p4",
-                    "-rc:v", "vbr",
-                    "-cq:v", "20",
-                    "-b:v", "0",
-                ]
-            else:
-                self._log(" -> Encoder: libx264 (CPU, NVENC not available)")
-                encoder_args = [
-                    "-c:v", "libx264",
-                    "-crf", "18",
-                    "-preset", "medium",
-                ]
-            command = [
-                self.config.ffmpeg_exe,
-                "-loglevel", "warning",
-                "-progress", "pipe:2",
-                "-nostats",
-                "-y",
-                "-i", str(self.input_path),
-                "-vf", subtitle_filter,
-                *encoder_args,
-                "-c:a", "aac",
-                "-q:a", "2",
-                self.output_video,
+                "-disposition:s:0", "default",
+                str(output),
             ]
 
+        self._log("[Step 4/4] Burning subtitles into video...")
+        if self._probe_nvenc_available():
+            self._log(" -> Encoder: h264_nvenc (GPU)")
+            encoder_args = [
+                "-c:v", "h264_nvenc",
+                "-preset", "p4",
+                "-rc:v", "vbr",
+                "-cq:v", "20",
+                "-b:v", "0",
+            ]
+        else:
+            self._log(" -> Encoder: libx264 (CPU, NVENC not available)")
+            encoder_args = [
+                "-c:v", "libx264",
+                "-crf", "18",
+                "-preset", "medium",
+            ]
+        return [
+            *command,
+            "-vf", f"subtitles=subtitles.srt:force_style='{self._subtitle_style_string()}'",
+            *encoder_args,
+            "-pix_fmt", "yuv420p",  # NVENC cannot encode 10-bit H.264, and few players show it
+            "-c:a", "aac",
+            "-q:a", "2",
+            str(output),
+        ]
+
+    def _run_ffmpeg(self, command: list[str], folder: str) -> None:
         self._report_progress("render", 60, "Starting FFmpeg")
         process = subprocess.Popen(
             command,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
-            text=True,
-            universal_newlines=True,
+            encoding="utf-8",
+            errors="replace",
+            cwd=folder,
         )
         assert process.stderr is not None
+        messages: collections.deque[str] = collections.deque(maxlen=15)
         try:
             for raw_line in process.stderr:
                 line = raw_line.strip()
                 if not line:
                     continue
+                if not re.match(r"\w+=", line):  # progress reports are key=value lines
+                    messages.append(line)
 
                 current_seconds = None
                 if line.startswith("out_time_us="):
@@ -1350,12 +1461,10 @@ class SubtitlePipeline:
             process.wait()
             raise
 
-        return_code = process.wait()
-        if return_code != 0:
-            raise subprocess.CalledProcessError(return_code, command)
-        self._log(f" -> Video output ready: {self.output_video}")
-        self._report_progress("done", 100, "Video output ready")
-        return self.output_video
+        if process.wait() != 0:
+            for message in messages:
+                self._log(f"FFmpeg: {message}")
+            raise RuntimeError("FFmpeg could not render the video.")
 
     def _run_burn_only(self) -> SubtitleJobResult:
         """Fast path: skip transcription and translation, burn a user-supplied SRT directly."""
@@ -1368,14 +1477,11 @@ class SubtitlePipeline:
 
             self.output_srt = str(srt_path)
 
-            # Derive output video path from the input video stem
-            output_dir = (
-                Path(self.config.output_dir).resolve()
-                if self.config.output_dir
-                else self.input_path.parent
+            output_video = (
+                Path(self.config.output_video) if self.config.output_video
+                else self._resolve_output_dir() / f"{self.input_path.stem}_burn.mp4"
             )
-            output_dir.mkdir(parents=True, exist_ok=True)
-            self.output_video = str(output_dir / f"{self.input_path.stem}_burn.mp4")
+            self.output_video = str(output_video.resolve())
 
             self._log("[Step 1/2] Using existing subtitle file...")
             self._log(f" -> SRT: {self.output_srt}")
@@ -1392,12 +1498,7 @@ class SubtitlePipeline:
                 success=True,
             )
         except Exception as exc:
-            self._report_progress(
-                "failed",
-                self._last_reported_progress if self._last_reported_progress >= 0 else 0,
-                str(exc),
-            )
-            self._log(f"Failed: {exc}")
+            self._report_failure(exc)
             return SubtitleJobResult(
                 output_video=None,
                 output_srt=None,
@@ -1409,13 +1510,17 @@ class SubtitlePipeline:
     def run(self) -> SubtitleJobResult:
         if self.config.external_srt:
             return self._run_burn_only()
+        written_srt = None  # not simply "the file exists": that may be from an earlier job
         try:
             self._report_progress("start", 0, "Preparing job")
             segments = self.transcribe()
+            if not segments:
+                raise ValueError("No speech was found in the video, so there is nothing to subtitle.")
             translated_segments = self.translate(segments)
             subtitle_chunks = self.build_subtitle_chunks(translated_segments)
-            self.write_srt(subtitle_chunks)
+            written_srt = self.write_srt(subtitle_chunks)
             self.render_video()
+            self.cache.clear_translations(self.config.target_language)
             self._log("Done: all steps completed successfully.")
             return SubtitleJobResult(
                 output_video=self.output_video,
@@ -1424,11 +1529,10 @@ class SubtitlePipeline:
                 success=True,
             )
         except Exception as exc:
-            self._report_progress("failed", self._last_reported_progress if self._last_reported_progress >= 0 else 0, str(exc))
-            self._log(f"Failed: {exc}")
+            self._report_failure(exc)
             return SubtitleJobResult(
                 output_video=None,
-                output_srt=self.output_srt if self.output_srt and os.path.exists(self.output_srt) else None,
+                output_srt=written_srt,
                 logs=self.logs,
                 success=False,
                 error=str(exc),

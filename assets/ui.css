@@ -53,6 +53,7 @@
 .st-key-job { padding: 8px 24px 24px; gap: 18px; }
 .st-key-style { padding: 16px 20px 18px; gap: 12px; container-type: inline-size; }
 .st-key-result { padding: 16px 20px; gap: 4px; }
+.st-key-result_summary { gap: 4px; }
 .st-key-style h3, .st-key-result h3 { font-size: 15px; font-weight: 700; line-height: 1.5; padding: 0; }
 
 /* ── Stage: preview and progress ──────────────────────────────────────── */
@@ -201,13 +202,15 @@
 [class*="st-key-result_file_"] { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 14px; align-items: center; padding: 12px 0; }
 [class*="st-key-result_file_"] > * { width: auto; min-width: 0; }
 .st-key-result_file_subtitles { border-top: 1px solid var(--hair); }
+.st-key-reburn { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 14px; align-items: center; padding: 12px 0; border-top: 1px solid var(--hair); }
+.st-key-reburn > * { width: auto; min-width: 0; }
 .vt-file { display: grid; grid-template-columns: 44px minmax(0, 1fr); gap: 14px; align-items: center; }
 .vt-file p { margin: 0; line-height: 1.5; overflow-wrap: anywhere; }
 .vt-file p + p { font-size: 12.5px; color: var(--ink-2); }
 .vt-ext { font-size: 11px; font-weight: 700; background: var(--stage); color: #fff; border-radius: 6px; height: 32px; display: grid; place-items: center; }
 .vt-ext.vt-srt { background: var(--cue); color: var(--ink); }
-.st-key-job_log pre { background: var(--stage); max-height: 260px; }
-.st-key-job_log code { color: #D5DEE6; font-size: 12.5px; }
+[class*="st-key-job_log"] pre { background: var(--stage); max-height: 260px; }
+[class*="st-key-job_log"] code { color: #D5DEE6; font-size: 12.5px; }
 
 /* ── Smaller windows ──────────────────────────────────────────────────── */
 /* the style panel follows its own width, which depends on the window height too */
@@ -233,5 +236,5 @@
   .vt-portrait.vt-screen { aspect-ratio: 4 / 5; }
   .st-key-style_header { flex-wrap: wrap; }
   .st-key-style_header > [data-testid="stElementContainer"]:has([data-testid="stCaptionContainer"]) { order: 3; flex-basis: 100%; }
-  [class*="st-key-result_file_"] { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  [class*="st-key-result_file_"], .st-key-reburn { grid-template-columns: minmax(0, 1fr); gap: 8px; }
 }

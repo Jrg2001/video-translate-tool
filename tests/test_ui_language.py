@@ -248,14 +248,19 @@ class InterfaceLanguageTests(unittest.TestCase):
 
             def fail_rendering(config, log_hook=None, progress_hook=None):
                 progress_hook({"stage": "failed", "percent": 72, "detail": "ffmpeg"})
-                return SubtitleJobResult(None, str(subtitle), [], False,
-                                         "Command '['ffmpeg']' returned non-zero exit status 1.")
+                return SubtitleJobResult(None, str(subtitle), [], False, "FFmpeg could not render the video.")
+
+            def fail_translation(config, log_hook=None, progress_hook=None):
+                progress_hook({"stage": "failed", "percent": 35, "detail": "network"})
+                return SubtitleJobResult(None, None, [], False,
+                                         "Could not reach DeepSeek. Check the network and try again.")
 
             cases = [
-                (ValueError(missing_key), "缺少 DEEPSEEK_API_KEY，请在本地 .env 文件中配置。", "未能开始", False),
-                (fail_rendering, "FFmpeg 没有成功生成视频。", "生成视频时失败", True),
+                (ValueError(missing_key), "缺少 DEEPSEEK_API_KEY，请在本地 .env 文件中配置。", "未能开始", None),
+                (fail_translation, "连接不上 DeepSeek，请检查网络后重试。", "翻译字幕时失败", "已完成的部分已经保存"),
+                (fail_rendering, "FFmpeg 没有成功生成视频。", "生成视频时失败", "字幕文件已经生成"),
             ]
-            for side_effect, error, status, keeps_srt in cases:
+            for side_effect, error, status, advice in cases:
                 with patch("subtitle_pipeline.run_subtitle_job", side_effect=side_effect):
                     app = self.new_app()
                     app.text_input(key="local_video_path").set_value(str(video))
@@ -265,7 +270,45 @@ class InterfaceLanguageTests(unittest.TestCase):
                 self.assertEqual(app.error[0].value, error)
                 self.assertIn(status, status_text(app))
                 self.assertFalse(app.button(key="start_job").disabled)
-                self.assertEqual(any("字幕文件已经生成" in item.value for item in app.caption), keeps_srt)
+                for text in ("字幕文件已经生成", "已完成的部分已经保存"):
+                    self.assertEqual(any(text in item.value for item in app.caption), text == advice, text)
+
+    def test_result_can_be_burned_again_with_another_style(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            video, output, subtitle = (folder / name for name in ("a.mp4", "a_zh_burn.mp4", "a_zh.srt"))
+            for file in (video, output, subtitle):
+                file.write_bytes(b"content")
+            jobs = []
+
+            def job(config, log_hook=None, progress_hook=None):
+                jobs.append(config)
+                failed = len(jobs) == 2
+                progress_hook({"stage": "failed" if failed else "done", "percent": 70 if failed else 100})
+                if failed:
+                    return SubtitleJobResult(None, None, [], False, "FFmpeg could not render the video.")
+                return SubtitleJobResult(config.output_video or str(output), str(subtitle), [], True)
+
+            with patch("subtitle_pipeline.run_subtitle_job", side_effect=job):
+                app = self.new_app()
+                app.text_input(key="local_video_path").set_value(str(video))
+                app.text_input(key="output_dir").set_value(directory)
+                app.button(key="start_job").click().run()
+                self.segment(app, "ui_style_preset").set_value("YouTube").run()
+                app.text_input(key="local_video_path").set_value("D:/another.mp4").run()
+                for _ in range(2):  # still offered after the first attempt fails
+                    app.button(key="reburn_job").click().run()
+                    self.assertFalse(app.exception)
+            self.assertIsNone(jobs[0].external_srt)
+            for config in jobs[1:]:
+                self.assertEqual((config.input_video, config.external_srt, config.output_video),
+                                 (str(video), str(subtitle), str(output)))
+                self.assertEqual(config.style.effect, "box")
+            self.assertIn("已完成", status_text(app))
+            self.assertEqual(self.segment(app, "job_mode").value, "full")
+            subtitle.unlink()
+            app.run()
+            self.assertNotIn("reburn_job", [button.key for button in app.button])
 
     def test_interrupted_progress_retranslates_from_original_details(self):
         app = self.new_app()

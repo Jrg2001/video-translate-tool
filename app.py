@@ -50,6 +50,7 @@ DEFAULT_STATE = {
     "job_progress_detail": "",
     "job_progress_mode": "full",
     "job_elapsed": None,
+    "reburn": None,
     "detected_orientation": None,
     "_last_vid_key": "",
     "_target_chosen": False,
@@ -186,39 +187,41 @@ def resolved_font_name() -> str:
 
 
 def detect_video_orientation(local_path: str | None, uploaded_file) -> str | None:
-    """Return 'portrait' or 'landscape' using ffprobe, or None if it cannot tell.
-
-    For uploaded files only the first 10 MB are written to a temp file so we
-    never block on reading a full 2 GB upload just to parse video dimensions.
-    """
-    def probe(path: str) -> dict:
+    """Return 'portrait' or 'landscape' using ffprobe, or None if it cannot tell."""
+    def probe(path: str) -> str | None:
         proc = subprocess.run(
             ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_streams", path],
-            capture_output=True, text=True, timeout=10,
+            capture_output=True, encoding="utf-8", errors="replace", timeout=10,
         )
-        return json.loads(proc.stdout)
+        for stream in json.loads(proc.stdout or "{}").get("streams", []):
+            width, height = stream.get("width"), stream.get("height")
+            if stream.get("codec_type") != "video" or not width or not height:
+                continue
+            # Phones store portrait video sideways, with a note to rotate it.
+            rotation = next(
+                (data["rotation"] for data in stream.get("side_data_list", []) if "rotation" in data),
+                stream.get("tags", {}).get("rotate", 0),
+            )
+            if round(float(rotation)) % 180 == 90:
+                width, height = height, width
+            return "portrait" if height > width else "landscape"
+        return None
 
     try:
         if local_path:
-            data = probe(local_path)
-        else:
-            uploaded_file.seek(0)
-            chunk = uploaded_file.read(10 * 1024 * 1024)  # enough for most container headers
-            uploaded_file.seek(0)
-            suffix = Path(uploaded_file.name).suffix or ".tmp"
-            with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tf:
-                tf.write(chunk)
-                tmp_path = tf.name
+            return probe(local_path)
+        content = uploaded_file.getbuffer()
+        # The first 10 MB usually describe the video; phones often put that part
+        # at the end of the file instead, and then all of it is needed.
+        for size in (10 * 1024 * 1024, len(content)):
+            with tempfile.NamedTemporaryFile(suffix=Path(uploaded_file.name).suffix, delete=False) as tf:
+                tf.write(content[:size])
             try:
-                data = probe(tmp_path)
+                orientation = probe(tf.name)
             finally:
-                os.unlink(tmp_path)
-
-        for stream in data.get("streams", []):
-            if stream.get("codec_type") == "video":
-                w = int(stream.get("width", 1) or 1)
-                h = int(stream.get("height", 1) or 1)
-                return "portrait" if h > w else "landscape"
+                os.unlink(tf.name)
+            if orientation or size >= len(content):
+                return orientation
     except Exception:
         pass
     return None
@@ -323,16 +326,25 @@ def request_job() -> None:
 
     if state.job_mode == "full":
         state["_target_chosen"] = True  # running a job with it confirms the default
+    state.reburn = None
+    queue_job(state.job_mode, input_video=input_video, output_dir=output_dir, external_srt=external_srt)
+
+
+def request_reburn() -> None:
+    """Burn the last result's subtitles again, using the style chosen now."""
+    queue_job("burn_only", **st.session_state.reburn)
+
+
+def queue_job(mode: str, **request) -> None:
+    state = st.session_state
     state.job_logs = []
     state.job_result = None
     state.job_progress = 0.0
     state.job_progress_stage = "start"
     state.job_progress_detail = ""
-    state.job_progress_mode = state.job_mode
+    state.job_progress_mode = mode
     state.job_elapsed = None
-    state["_job_request"] = {
-        "input_video": input_video, "output_dir": output_dir, "external_srt": external_srt,
-    }
+    state["_job_request"] = request
 
 
 def browse_output_directory() -> None:
@@ -357,7 +369,7 @@ def browse_output_directory() -> None:
 
 def build_job_config(request: dict) -> SubtitleJobConfig:
     state = st.session_state
-    if state.job_mode == "full":
+    if state.job_progress_mode == "full":
         languages = {
             "source_language": state.source_language, "target_language": state.target_language,
             "subtitle_mode": state.subtitle_mode, "render_mode": state.render_mode,
@@ -538,7 +550,7 @@ def render_result_file(label: str, path_value: str | None, mime: str) -> None:
         )
 
 
-def render_job_result() -> None:
+def render_job_summary() -> None:
     state = st.session_state
     result = state.job_result
     if result and result["success"]:
@@ -546,15 +558,51 @@ def render_job_result() -> None:
         render_result_file("Video", result["output_video"], "video/mp4")
         render_result_file("Subtitles", result["output_srt"], "application/x-subrip")
     elif result:
-        error = result["error"] or "Job failed"
-        if re.match(r"Command .* returned non-zero exit status", error, re.DOTALL):
-            error = "FFmpeg could not render the video."
-        st.error(translate_detail(error, state.ui_language))
-        if result["output_srt"] and state.job_progress_mode == "full":
-            st.caption(t("The subtitle file was saved. Check the log, then continue from Burn existing SRT without translating again."))
+        st.error(translate_detail(result["error"] or "Job failed", state.ui_language))
+        if state.job_progress_mode == "full":
+            if result["output_srt"]:
+                st.caption(t("The subtitle file was saved. Check the log, then continue from Burn existing SRT without translating again."))
+            elif state.job_progress >= 25:  # transcription is complete
+                st.caption(t("Finished work is saved. Start again to continue from here."))
+
+
+def render_result_panel(running: bool):
+    """Show the last result, or return a placeholder for the log of the running job.
+
+    The summary, the burn-again row and the log always fill the same three slots.
+    If one moved between runs, the browser could keep showing its old copy as well.
+    """
+    state = st.session_state
+    result = state.job_result
+    can_reburn = bool(state.reburn) and not running and all(
+        Path(state.reburn[key]).exists() for key in ("input_video", "external_srt")
+    )
+    if not (running or result or can_reburn or state.job_logs):
+        return None
+
+    if result:
+        with st.container(key="result_summary"):
+            render_job_summary()
+    else:
+        st.empty()
+
+    if can_reburn:
+        with st.container(key="reburn"):
+            st.caption(t(
+                "Changed the style or edited the SRT file? This replaces {name} without transcribing or translating again.",
+                name=Path(state.reburn["output_video"]).name,
+            ))
+            st.button(t("Burn again"), key="reburn_job", on_click=request_reburn)
+    else:
+        st.empty()
+
+    # The browser remembers a closed expander, so a failure gets its own, opened one.
+    failed = bool(result) and not result["success"]
+    with st.expander(t("Log"), expanded=state.verbose or failed, key="job_log_failed" if failed else "job_log"):
+        log_placeholder = st.empty()
     if state.job_logs:
-        with st.expander(t("Log"), expanded=state.verbose, key="job_log"):
-            st.code("\n".join(state.job_logs), language="text")
+        log_placeholder.code("\n".join(state.job_logs), language="text")
+    return log_placeholder
 
 
 # ── Page ──────────────────────────────────────────────────────────────────
@@ -740,13 +788,10 @@ with stage_area:
     progress_placeholder = st.empty()
 progress_placeholder.html(progress_html(running))
 
-if not running:
-    with result_area:
-        render_job_result()
-else:
-    with result_area, st.expander(t("Log"), expanded=st.session_state.verbose, key="job_log"):
-        log_placeholder = st.empty()
+with result_area:
+    log_placeholder = render_result_panel(running)
 
+if running:
     def append_log(message: str) -> None:
         st.session_state.job_logs.append(message)
         log_placeholder.code("\n".join(st.session_state.job_logs), language="text")
@@ -773,6 +818,14 @@ else:
             "success": False, "output_video": None, "output_srt": None, "error": str(exc),
         }
     st.session_state.job_elapsed = time.monotonic() - started_at
-    if job_mode == "full" and st.session_state.job_result["output_srt"]:
-        st.session_state.external_srt_path = st.session_state.job_result["output_srt"]
+    job_result = st.session_state.job_result
+    if job_result["output_srt"] and st.session_state.job_progress_mode == "full":
+        st.session_state.external_srt_path = job_result["output_srt"]
+    if job_result["success"] and Path(job_result["output_video"]).suffix == ".mp4":  # .mkv has soft subtitles
+        st.session_state.reburn = {
+            "input_video": job_request["input_video"],
+            "output_dir": job_request["output_dir"],
+            "external_srt": job_result["output_srt"],
+            "output_video": job_result["output_video"],
+        }
     st.rerun()  # unlock the form and show the result
