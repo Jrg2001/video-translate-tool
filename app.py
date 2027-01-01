@@ -52,6 +52,7 @@ DEFAULT_STATE = {
     "job_elapsed": None,
     "detected_orientation": None,
     "_last_vid_key": "",
+    "_target_chosen": False,
 }
 
 # Widgets whose option labels are translated via format_func.
@@ -115,8 +116,17 @@ def keep_alive(*keys: str) -> None:
         st.session_state[key] = st.session_state[key]
 
 
+def on_target_language_change() -> None:
+    st.session_state["_target_chosen"] = True
+
+
 def on_interface_language_change() -> None:
-    """Resend selected labels without changing the underlying option values."""
+    """Resend selected labels; the default target language follows the interface."""
+    state = st.session_state
+    # Never override the user's own choice, and never end up with the same
+    # language on both sides, which would skip the translation.
+    if not state["_target_chosen"] and state.source_language != state.ui_language:
+        state.target_language = state.ui_language
     # A new format_func updates options, but the browser can retain the old
     # selected label. Writing the same value back makes Streamlit explicitly
     # send its freshly translated label on the next render.
@@ -311,6 +321,8 @@ def request_job() -> None:
         state["_form_errors"] = errors
         return
 
+    if state.job_mode == "full":
+        state["_target_chosen"] = True  # running a job with it confirms the default
     state.job_logs = []
     state.job_result = None
     state.job_progress = 0.0
@@ -393,7 +405,7 @@ def page_style() -> str:
 def preview_lines() -> list[str]:
     state = st.session_state
     if state.job_mode != "full":
-        return [SAMPLE_LINES["zh"]]
+        return [SAMPLE_LINES[state.ui_language]]  # the SRT's language is unknown
     target = state.target_language
     source = state.source_language
     if source == "auto":
@@ -640,6 +652,7 @@ with job_area:
                     list(LANGUAGE_CONFIG),
                     format_func=language_labels.get,
                     key="target_language",
+                    on_change=on_target_language_change,
                     disabled=running,
                 )
             if source_language == target_language:

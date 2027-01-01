@@ -73,6 +73,30 @@ class InterfaceLanguageTests(unittest.TestCase):
                 self.assertEqual(app.session_state[key], value, key)
         self.assertEqual(app.selectbox(key="target_language").options, ["简体中文", "英语", "日语", "韩语"])
 
+    def test_default_target_and_preview_follow_the_interface_language(self):
+        app = self.new_app()
+        for language, sample in [("en", "Welcome back"), ("zh", "欢迎回到"), ("en", "Welcome back")]:
+            self.switch(app, language)
+            self.assertEqual(app.selectbox(key="target_language").value, language)
+            self.assertIn(sample, preview(app))
+        self.segment(app, "job_mode").set_value("burn_only").run()
+        self.assertIn("Welcome back", preview(app))
+        self.switch(app, "zh")
+        self.assertIn("欢迎回到", preview(app))
+
+    def test_chosen_target_language_is_not_replaced(self):
+        app = self.new_app()
+        app.selectbox(key="target_language").set_value("ja").run()
+        app.selectbox(key="target_language").set_value("zh").run()
+        self.switch(app, "en")
+        self.assertEqual(app.selectbox(key="target_language").value, "zh")
+
+    def test_default_target_never_becomes_the_spoken_language(self):
+        app = self.new_app()
+        app.selectbox(key="source_language").set_value("en").run()
+        self.switch(app, "en")
+        self.assertEqual(app.selectbox(key="target_language").value, "zh")
+
     def test_burn_only_and_custom_font_survive_switch(self):
         app = self.new_app()
         self.segment(app, "job_mode").set_value("burn_only").run()
