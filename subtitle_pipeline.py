@@ -813,6 +813,10 @@ class SubtitlePipeline:
                 "text": seg.text,
                 "words": words,
             })
+            # Regular updates also let the UI stop a job while it is transcribing.
+            if info.duration:
+                done = min(seg.end / info.duration, 1.0)
+                self._report_progress("transcribe", 5 + 20 * done, f"{len(segments)} segments")
 
         self.detected_source_language = self._normalize_language_code(info.language)
         if self.detected_source_language:
@@ -1290,29 +1294,34 @@ class SubtitlePipeline:
             universal_newlines=True,
         )
         assert process.stderr is not None
-        for raw_line in process.stderr:
-            line = raw_line.strip()
-            if not line:
-                continue
+        try:
+            for raw_line in process.stderr:
+                line = raw_line.strip()
+                if not line:
+                    continue
 
-            current_seconds = None
-            if line.startswith("out_time_us="):
-                try:
-                    current_seconds = int(line.split("=", 1)[1]) / 1_000_000
-                except ValueError:
-                    current_seconds = None
-            elif line.startswith("out_time="):
-                time_value = line.split("=", 1)[1]
-                try:
-                    hours, minutes, seconds = time_value.split(":")
-                    current_seconds = int(hours) * 3600 + int(minutes) * 60 + float(seconds)
-                except ValueError:
-                    current_seconds = None
+                current_seconds = None
+                if line.startswith("out_time_us="):
+                    try:
+                        current_seconds = int(line.split("=", 1)[1]) / 1_000_000
+                    except ValueError:
+                        current_seconds = None
+                elif line.startswith("out_time="):
+                    time_value = line.split("=", 1)[1]
+                    try:
+                        hours, minutes, seconds = time_value.split(":")
+                        current_seconds = int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+                    except ValueError:
+                        current_seconds = None
 
-            if current_seconds is not None and self.media_duration:
-                render_fraction = min(max(current_seconds / self.media_duration, 0.0), 1.0)
-                overall_percent = 60 + 40 * render_fraction
-                self._report_progress("render", overall_percent, f"Rendering video ({overall_percent:.0f}%)")
+                if current_seconds is not None and self.media_duration:
+                    render_fraction = min(max(current_seconds / self.media_duration, 0.0), 1.0)
+                    overall_percent = 60 + 40 * render_fraction
+                    self._report_progress("render", overall_percent, f"Rendering video ({overall_percent:.0f}%)")
+        except BaseException:  # includes Streamlit's stop/rerun signals
+            process.kill()
+            process.wait()
+            raise
 
         return_code = process.wait()
         if return_code != 0:
