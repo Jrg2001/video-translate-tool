@@ -5,11 +5,18 @@ maxUploadSize = 2048
 # Hide the "Deploy" button and developer menu items; this is a local tool.
 toolbarMode = "minimal"
 
+# Layout and component styling live in assets/ui.css.
 [theme]
 base = "light"
-primaryColor = "#4F6BED"
-backgroundColor = "#FFFFFF"
-secondaryBackgroundColor = "#F4F6FB"
-textColor = "#1F2937"
-borderColor = "#E3E7F0"
-baseRadius = "medium"
+primaryColor = "#17222D"
+backgroundColor = "#E4E9ED"
+secondaryBackgroundColor = "#FFFFFF"
+textColor = "#17222D"
+borderColor = "#BCC7D1"
+redColor = "#B3261E"
+showWidgetBorder = true
+baseRadius = "8px"
+baseFontSize = 14
+# System fonts only, so the page renders without network access.
+font = "'HarmonyOS Sans SC', MiSans, 'PingFang SC', 'Microsoft YaHei UI', 'Microsoft YaHei', 'Noto Sans CJK SC', system-ui, sans-serif"
+codeFont = "'Cascadia Mono', 'Cascadia Code', Consolas, 'SF Mono', Menlo, monospace"

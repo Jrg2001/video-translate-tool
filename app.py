@@ -1,7 +1,11 @@
+import base64
+import html
 import json
 import os
+import re
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 
 import streamlit as st
@@ -9,17 +13,102 @@ import streamlit as st
 from subtitle_pipeline import FONT_PRESETS, LANGUAGE_CONFIG, STYLE_PRESETS, SubtitleJobConfig, SubtitleStyle, hex_to_ass_colour, run_subtitle_job
 from ui_i18n import translate, translate_detail
 
+ASSETS_DIR = Path(__file__).resolve().parent / "assets"
 SUPPORTED_VIDEO_EXTENSIONS = (".mp4", ".mkv", ".mov", ".avi", ".webm")
-# Selectbox/radio widgets whose labels are translated via format_func.
+
+DEFAULT_STATE = {
+    "ui_language": "zh",
+    "job_mode": "full",
+    "input_source": "local_path",
+    "local_video_path": "",
+    "external_srt_path": "",
+    "source_language": "auto",
+    "target_language": "zh",
+    "subtitle_mode": "single",
+    "render_mode": "burned",
+    "output_dir": str(Path.home() / "video_translate_outputs"),
+    "model_size": "small",
+    "batch_size": 10,
+    "translation_workers": 3,
+    "verbose": False,
+    "ui_orientation": "landscape",
+    "ui_style_preset": "Custom",
+    "ui_font_preset": "Noto Sans CJK SC",
+    "custom_font_name": "",
+    "ui_font_size": 20,
+    "ui_bottom_margin": 30,
+    "ui_outline_width": 2,
+    "ui_text_color": "#FFFFFF",
+    "ui_outline_color": "#000000",
+    "job_logs": [],
+    "job_result": None,
+    "job_progress": 0.0,
+    "job_progress_stage": "",
+    "job_progress_detail": "",
+    "job_progress_mode": "full",
+    "job_elapsed": None,
+    "detected_orientation": None,
+    "_last_vid_key": "",
+}
+
+# Widgets whose option labels are translated via format_func.
 TRANSLATED_CHOICE_STATE_KEYS = (
-    "job_mode", "input_source", "output_dir_source", "source_language",
-    "target_language", "subtitle_mode", "render_mode",
-    "ui_style_preset", "ui_font_preset", "ui_orientation",
+    "job_mode", "input_source", "source_language", "target_language",
+    "subtitle_mode", "render_mode", "ui_style_preset", "ui_font_preset",
+    "ui_orientation",
 )
+
+JOB_MODES = {"full": "Translate video", "burn_only": "Burn existing SRT"}
+INPUT_SOURCES = {"local_path": "Local path", "upload": "Upload"}
+SUBTITLE_MODES = {"single": "Single", "bilingual": "Bilingual"}
+RENDER_MODES = {"burned": "Burned", "soft": "Soft"}
+ORIENTATIONS = {"landscape": "Landscape 16:9", "portrait": "Portrait 9:16"}
+
+# (label, label when this step fails, start %, end %, relative width). The
+# percentages are the ranges subtitle_pipeline reports for each step.
+TRANSCRIBE = ("Transcribe", "Transcription failed", 0, 25, 25)
+TRANSLATE = ("Translate", "Translation failed", 25, 55, 30)
+CHAPTERS = {
+    "full": (TRANSCRIBE, TRANSLATE,
+             ("SRT", "Writing the subtitle file failed", 55, 60, 7),
+             ("Render video", "Rendering failed", 60, 100, 40)),
+    "burn_only": (("SRT", "Reading the subtitle file failed", 0, 60, 12),
+                  ("Render video", "Rendering failed", 60, 100, 88)),
+}
+
+# FFmpeg converts SRT to ASS on a 288-unit-high canvas, and libass scales fonts
+# by their Windows ascent + descent, so the visible em size is smaller than
+# FontSize by this per-font ratio. Both are needed for a faithful preview.
+ASS_CANVAS_HEIGHT = 288
+DEFAULT_EM_RATIO = 0.691  # Noto Sans CJK
+CJK_FALLBACK_EM_RATIO = 0.758  # Microsoft YaHei, used when a Latin font lacks CJK glyphs
+FONT_EM_RATIOS = {
+    "Microsoft YaHei": 0.758, "Microsoft JhengHei": 0.752, "SimHei": 1.0,
+    "Arial": 0.895, "Segoe UI": 0.752,
+}
+LATIN_ONLY_FONTS = {"Arial", "Segoe UI"}
+MAX_BOTTOM_MARGIN = 240  # larger values push subtitles off the 288-unit canvas
+SAMPLE_LINES = {
+    "zh": "欢迎回到本频道",
+    "en": "Welcome back to the channel",
+    "ja": "チャンネルへようこそ",
+    "ko": "채널에 오신 것을 환영합니다",
+}
 
 
 def t(message: str, **values) -> str:
-    return translate(message, interface_language, **values)
+    return translate(message, st.session_state.ui_language, **values)
+
+
+def init_state() -> None:
+    for key, value in DEFAULT_STATE.items():
+        st.session_state.setdefault(key, list(value) if isinstance(value, list) else value)
+
+
+def keep_alive(*keys: str) -> None:
+    """Keep settings of widgets hidden in this run; Streamlit drops them otherwise."""
+    for key in keys:
+        st.session_state[key] = st.session_state[key]
 
 
 def on_interface_language_change() -> None:
@@ -27,75 +116,79 @@ def on_interface_language_change() -> None:
     # A new format_func updates options, but the browser can retain the old
     # selected label. Writing the same value back makes Streamlit explicitly
     # send its freshly translated label on the next render.
-    for key in TRANSLATED_CHOICE_STATE_KEYS:
-        if key in st.session_state:
-            st.session_state[key] = st.session_state[key]
+    keep_alive(*TRANSLATED_CHOICE_STATE_KEYS)
 
+
+# ── Subtitle style state ──────────────────────────────────────────────────
 
 def ass_to_hex(ass_color: str) -> str:
     """Convert ASS colour token (&H00BBGGRR) to CSS hex (#RRGGBB)."""
-    import re as _re
-    if _re.fullmatch(r"&H00[0-9A-Fa-f]{6}", ass_color or ""):
+    if re.fullmatch(r"&H00[0-9A-Fa-f]{6}", ass_color or ""):
         b, g, r = ass_color[4:6], ass_color[6:8], ass_color[8:10]
         return f"#{r}{g}{b}".upper()
     return "#FFFFFF"
 
 
 def on_style_preset_change() -> None:
-    """Callback: push preset values into session_state so all widgets reflect the new style."""
-    preset_name = st.session_state.get("ui_style_preset", "Custom")
-    preset = STYLE_PRESETS.get(preset_name, {})
+    """Push preset values into session_state so all widgets reflect the new style."""
+    preset = STYLE_PRESETS.get(st.session_state.ui_style_preset)
     if not preset:
         return
-    font_labels = [label for label, _ in FONT_PRESETS]
-    if "font_name" in preset and preset["font_name"] in font_labels:
-        st.session_state["ui_font_preset"] = preset["font_name"]
-    if "font_size" in preset:
-        st.session_state["ui_font_size"] = int(preset["font_size"])
-    if "margin_v" in preset:
-        st.session_state["ui_bottom_margin"] = int(preset["margin_v"])
-    if "outline" in preset:
-        st.session_state["ui_outline_width"] = int(preset["outline"])
-    if "primary_colour" in preset:
-        st.session_state["ui_text_color"] = ass_to_hex(preset["primary_colour"])
-    if "outline_colour" in preset:
-        st.session_state["ui_outline_color"] = ass_to_hex(preset["outline_colour"])
+    st.session_state.ui_font_preset = preset["font_name"]
+    st.session_state.ui_font_size = int(preset["font_size"])
+    st.session_state.ui_bottom_margin = int(preset["margin_v"])
+    st.session_state.ui_outline_width = int(preset["outline"])
+    st.session_state.ui_text_color = ass_to_hex(preset["primary_colour"])
+    st.session_state.ui_outline_color = ass_to_hex(preset["outline_colour"])
 
 
-def detect_video_orientation(local_path: str | None, uploaded_file) -> str:
-    """Return 'portrait' or 'landscape' using ffprobe.
+def mark_style_custom() -> None:
+    """A manual change means the style no longer matches the chosen preset."""
+    st.session_state.ui_style_preset = "Custom"
+
+
+def apply_orientation_defaults() -> None:
+    portrait = st.session_state.ui_orientation == "portrait"
+    st.session_state.ui_font_size = 15 if portrait else 20
+    st.session_state.ui_bottom_margin = 80 if portrait else 30
+    mark_style_custom()
+
+
+def resolved_font_name() -> str:
+    label = st.session_state.ui_font_preset
+    if label == "Custom":
+        return st.session_state.custom_font_name.strip() or "Noto Sans CJK SC"
+    return dict(FONT_PRESETS).get(label) or "Noto Sans CJK SC"
+
+
+def detect_video_orientation(local_path: str | None, uploaded_file) -> str | None:
+    """Return 'portrait' or 'landscape' using ffprobe, or None if it cannot tell.
 
     For uploaded files only the first 10 MB are written to a temp file so we
     never block on reading a full 2 GB upload just to parse video dimensions.
     """
+    def probe(path: str) -> dict:
+        proc = subprocess.run(
+            ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_streams", path],
+            capture_output=True, text=True, timeout=10,
+        )
+        return json.loads(proc.stdout)
+
     try:
         if local_path:
-            proc = subprocess.run(
-                ["ffprobe", "-v", "quiet", "-print_format", "json",
-                 "-show_streams", local_path],
-                capture_output=True, text=True, timeout=10,
-            )
-            data = json.loads(proc.stdout)
-        elif uploaded_file is not None:
-            _CHUNK = 10 * 1024 * 1024  # 10 MB is enough for most container headers
+            data = probe(local_path)
+        else:
             uploaded_file.seek(0)
-            chunk = uploaded_file.read(_CHUNK)
+            chunk = uploaded_file.read(10 * 1024 * 1024)  # enough for most container headers
             uploaded_file.seek(0)
             suffix = Path(uploaded_file.name).suffix or ".tmp"
             with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tf:
                 tf.write(chunk)
                 tmp_path = tf.name
             try:
-                proc = subprocess.run(
-                    ["ffprobe", "-v", "quiet", "-print_format", "json",
-                     "-show_streams", tmp_path],
-                    capture_output=True, text=True, timeout=10,
-                )
-                data = json.loads(proc.stdout)
+                data = probe(tmp_path)
             finally:
                 os.unlink(tmp_path)
-        else:
-            return "landscape"
 
         for stream in data.get("streams", []):
             if stream.get("codec_type") == "video":
@@ -104,423 +197,35 @@ def detect_video_orientation(local_path: str | None, uploaded_file) -> str:
                 return "portrait" if h > w else "landscape"
     except Exception:
         pass
-    return "landscape"
+    return None
 
 
-def _apply_orientation_defaults(orientation: str) -> None:
-    """Push orientation-appropriate style defaults into session_state."""
-    if orientation == "portrait":
-        st.session_state["ui_font_size"] = 15
-        st.session_state["ui_bottom_margin"] = 80
-        st.session_state["ui_orientation"] = "Portrait (9:16)"
+def sync_detected_orientation(uploaded_file) -> None:
+    """Probe a newly selected video and adapt the style when its orientation differs."""
+    state = st.session_state
+    video_key = ""
+    local_path = None
+    if state.input_source == "upload":
+        if uploaded_file is not None:
+            video_key = f"upload:{uploaded_file.name}:{uploaded_file.size}"
     else:
-        st.session_state["ui_font_size"] = 20
-        st.session_state["ui_bottom_margin"] = 30
-        st.session_state["ui_orientation"] = "Landscape (16:9)"
+        local_path = clean_path(state.local_video_path)
+        if local_path:
+            video_key = f"local:{local_path}"
 
-
-def _on_orientation_change() -> None:
-    """Callback: user manually switched the orientation radio."""
-    orient_val = st.session_state.get("ui_orientation", "Landscape (16:9)")
-    _apply_orientation_defaults(
-        "portrait" if orient_val.startswith("Portrait") else "landscape"
-    )
-
-
-st.session_state.setdefault("ui_language", "zh")
-interface_language = st.session_state.ui_language
-st.set_page_config(page_title=t("Video Translate Tool"), layout="wide")
-
-title_column, language_column = st.columns([5, 2])
-with language_column:
-    st.radio(
-        "界面语言 / Language",
-        ["zh", "en"],
-        format_func=lambda language: {"zh": "中文", "en": "English"}[language],
-        key="ui_language",
-        on_change=on_interface_language_change,
-        horizontal=True,
-        label_visibility="collapsed",
-    )
-with title_column:
-    st.title(t("Video Translate Tool"))
-    st.caption(t("Local video translation with single or bilingual subtitle output."))
-
-if "job_logs" not in st.session_state:
-    st.session_state.job_logs = []
-if "job_result" not in st.session_state:
-    st.session_state.job_result = None
-if "selected_output_dir" not in st.session_state:
-    st.session_state.selected_output_dir = str(Path.home() / "video_translate_outputs")
-if "job_progress" not in st.session_state:
-    st.session_state.job_progress = 0.0
-if "job_progress_stage" not in st.session_state:
-    st.session_state.job_progress_stage = ""
-if "job_progress_detail" not in st.session_state:
-    st.session_state.job_progress_detail = ""
-if "detected_orientation" not in st.session_state:
-    st.session_state.detected_orientation = "landscape"
-if "_last_vid_key" not in st.session_state:
-    st.session_state["_last_vid_key"] = ""
-
-
-def pick_output_directory(initial_dir: str | None) -> tuple[str | None, str | None]:
-    try:
-        import tkinter as tk
-        from tkinter import filedialog
-
-        root = tk.Tk()
-        root.withdraw()
-        root.attributes("-topmost", True)
-        selected_dir = filedialog.askdirectory(initialdir=initial_dir or None)
-        root.destroy()
-    except Exception:
-        return None, t("Folder picker is unavailable in the current environment. Use Manual Path instead.")
-
-    return selected_dir or None, None
-
-input_col, preview_col = st.columns([3, 2], gap="large")
-status_area = st.container()
-
-# ── Main card: the inputs used on every run ───────────────────────────────
-job_card = input_col.container(border=True)
-with job_card:
-    st.markdown(t("#### 🎬 New Job"))
-    job_mode = st.selectbox(
-        t("Job Mode"),
-        [
-            ("full", "Full Pipeline (Transcribe → Translate → Burn)"),
-            ("burn_only", "Burn Existing SRT"),
-        ],
-        format_func=lambda item: t(item[1]),
-        key="job_mode",
-    )[0]
-
-    source_col, path_col = st.columns([1, 2])
-    with source_col:
-        input_source = st.selectbox(
-            t("Input Source"),
-            [("local_path", "Local File Path"), ("upload", "Upload File")],
-            index=0,
-            format_func=lambda item: t(item[1]),
-            key="input_source",
-            help=t("Upload File supports videos up to 2GB.") + " "
-                 + t("For larger files or local use, choose Local File Path."),
-        )[0]
-    uploaded_file = None
-    local_video_path = ""
-    with path_col:
-        if input_source == "upload":
-            uploaded_file = st.file_uploader(
-                t("Upload Video"),
-                type=[ext.lstrip(".") for ext in SUPPORTED_VIDEO_EXTENSIONS],
-                key="uploaded_video",
-            )
-        else:
-            local_video_path = st.text_input(
-                t("Local Video Path"),
-                value="",
-                key="local_video_path",
-                placeholder="D:/videos/example.mp4",
-            )
-
-    # SRT path input — only shown in burn-only mode
-    # Pre-fill with the last generated SRT so the user doesn't have to retype it.
-    external_srt_path = ""
-    if job_mode == "burn_only":
-        _last_srt = (
-            (st.session_state.job_result or {}).get("output_srt") or ""
-        )
-        external_srt_path = st.text_input(
-            t("Existing SRT File Path"),
-            value=_last_srt,
-            key="external_srt_path",
-            help=t("Path to the .srt subtitle file you want to burn into the video. Edit it first with any text editor, then come back here."),
-        )
-
-    if job_mode == "full":
-        source_lang_col, target_lang_col = st.columns(2)
-        with source_lang_col:
-            source_language_options = ["auto", *LANGUAGE_CONFIG.keys()]
-            source_language = st.selectbox(
-                t("Source Language"),
-                source_language_options,
-                index=0,
-                format_func=lambda code: t("Auto Detect" if code == "auto" else LANGUAGE_CONFIG[code]["label"]),
-                key="source_language",
-                help=t("Auto Detect uses Whisper language detection."),
-            )
-        with target_lang_col:
-            target_language = st.selectbox(
-                t("Target Language"),
-                list(LANGUAGE_CONFIG.keys()),
-                index=0,
-                format_func=lambda code: t(LANGUAGE_CONFIG[code]["label"]),
-                key="target_language",
-            )
-        subtitle_mode_col, render_mode_col = st.columns(2)
-        with subtitle_mode_col:
-            subtitle_mode = st.selectbox(
-                t("Subtitle Mode"),
-                [("single", "Single Language"), ("bilingual", "Bilingual (top/bottom)")],
-                format_func=lambda item: t(item[1]),
-                key="subtitle_mode",
-                help=t("Bilingual subtitles use the source text on top and the selected target language on the bottom."),
-            )[0]
-        with render_mode_col:
-            render_mode = st.selectbox(
-                t("Render Mode"),
-                [("burned", "Burned Subtitle Video"), ("soft", "Soft Subtitle Video")],
-                format_func=lambda item: t(item[1]),
-                key="render_mode",
-            )[0]
-    else:
-        # Burn-only mode: use sensible defaults, no UI needed for these.
-        # Soft mode would contradict re-burning and produce a confusing output name.
-        source_language = "auto"
-        target_language = "zh"
-        subtitle_mode = "single"
-        render_mode = "burned"
-
-# ── Auto-detect video orientation ─────────────────────────────────────────
-_vid_key = ""
-if input_source == "upload" and uploaded_file is not None:
-    _vid_key = f"upload:{uploaded_file.name}:{uploaded_file.size}"
-elif input_source == "local_path" and local_video_path.strip():
-    _vid_key = f"local:{local_video_path.strip()}"
-
-if _vid_key and _vid_key != st.session_state.get("_last_vid_key", ""):
-    # New video — run ffprobe and apply defaults
-    st.session_state["_last_vid_key"] = _vid_key
-    _detected = detect_video_orientation(
-        local_path=local_video_path.strip() if input_source == "local_path" else None,
-        uploaded_file=uploaded_file if input_source == "upload" else None,
-    )
-    if _detected != st.session_state.get("detected_orientation"):
-        st.session_state["detected_orientation"] = _detected
-        _apply_orientation_defaults(_detected)
-elif not _vid_key:
-    st.session_state["_last_vid_key"] = ""
-    st.session_state["detected_orientation"] = "landscape"
-
-_det_label = (
-    "🔍 Auto-detected: Portrait (9:16)"
-    if st.session_state.get("detected_orientation") == "portrait"
-    else "🔍 Auto-detected: Landscape (16:9)"
-) if _vid_key else "🔍 No video selected—defaulting to Landscape"
-
-# ── Sidebar: less frequently changed settings, grouped ────────────────────
-with st.sidebar:
-    st.header(t("Settings"))
-
-    with st.expander(t("📁 Output Settings"), expanded=True):
-        output_dir_source = st.selectbox(
-            t("Output Directory Source"),
-            [("manual", "Manual Path"), ("browse", "Browse Folder")],
-            index=0,
-            format_func=lambda item: t(item[1]),
-            key="output_dir_source",
-        )[0]
-        manual_output_dir = ""
-        if output_dir_source == "manual":
-            manual_output_dir = st.text_input(
-                t("Output Directory"),
-                value=st.session_state.selected_output_dir,
-                key="manual_output_dir",
-            )
-        else:
-            st.session_state["output_dir_display"] = st.session_state.selected_output_dir
-            st.text_input(
-                t("Selected Output Directory"),
-                disabled=True,
-                key="output_dir_display",
-            )
-            if st.button(
-                t("Browse Folder"),
-                key="browse_output_directory",
-                help=t("Browse Folder opens the local system folder picker.") + " "
-                     + t("If folder browsing is unavailable in the current environment, use Manual Path instead."),
-            ):
-                selected_dir, picker_error = pick_output_directory(st.session_state.selected_output_dir)
-                if picker_error:
-                    st.warning(picker_error)
-                elif selected_dir:
-                    st.session_state.selected_output_dir = selected_dir
-                    st.rerun()
-
-        st.radio(
-            t("Video Orientation"),
-            ["Landscape (16:9)", "Portrait (9:16)"],
-            format_func=t,
-            key="ui_orientation",
-            on_change=_on_orientation_change,
-            horizontal=True,
-            help=t("Auto-detected from the selected video. You can override manually."),
-        )
-        st.caption(t(_det_label))
-
-    with st.expander(t("🎨 Subtitle Style"), expanded=True):
-        st.selectbox(
-            t("Style Preset"),
-            list(STYLE_PRESETS.keys()),
-            format_func=t,
-            key="ui_style_preset",
-            on_change=on_style_preset_change,
-        )
-
-        font_preset_options = [label for label, _ in FONT_PRESETS]
-        font_preset = st.selectbox(
-            t("Font Preset"),
-            font_preset_options,
-            format_func=t,
-            key="ui_font_preset",
-            help=t("Available presets depend on fonts installed on your system. If a font is not installed, FFmpeg may fall back to another font."),
-        )
-        custom_font_name = ""
-        if font_preset == "Custom":
-            custom_font_name = st.text_input(t("Custom Font Name"), value="", key="custom_font_name")
-
-        selected_font_name = next(
-            (font_name for label, font_name in FONT_PRESETS if label == font_preset),
-            "Noto Sans CJK SC",
-        )
-        resolved_font_name = (
-            custom_font_name.strip() or "Noto Sans CJK SC"
-            if font_preset == "Custom"
-            else selected_font_name or "Noto Sans CJK SC"
-        )
-
-        font_size = st.slider(t("Font Size"), min_value=12, max_value=40, value=20, key="ui_font_size")
-        text_color_col, outline_color_col = st.columns(2)
-        with text_color_col:
-            text_color = st.color_picker(t("Text Color"), value="#FFFFFF", key="ui_text_color")
-        with outline_color_col:
-            outline_color = st.color_picker(t("Outline Color"), value="#000000", key="ui_outline_color")
-        _is_portrait = st.session_state.get("ui_orientation", "Landscape (16:9)").startswith("Portrait")
-        _margin_max = 1600 if _is_portrait else 900
-        # Clamp the stored value so it never exceeds the current slider range
-        _stored_margin = st.session_state.get("ui_bottom_margin", 80 if _is_portrait else 30)
-        st.session_state["ui_bottom_margin"] = max(10, min(int(_stored_margin), _margin_max))
-        bottom_margin = st.slider(
-            t("Bottom Margin"),
-            min_value=10,
-            max_value=_margin_max,
-            help=t("Pixels from the bottom of the video frame. Portrait mode allows larger values."),
-            key="ui_bottom_margin",
-        )
-        st.caption(t("Style settings apply to burned subtitles. Soft subtitle appearance depends on the video player."))
-
-    with st.expander(t("⚙️ Advanced Settings")):
-        if job_mode == "full":
-            model_size = st.selectbox(
-                t("Whisper Model"),
-                ["tiny", "base", "small", "medium", "large"],
-                index=2,
-                key="model_size",
-                help=t("Smaller models are faster. Larger models are usually more accurate."),
-            )
-            batch_size = st.slider(t("Batch Size"), min_value=1, max_value=20, value=10, key="batch_size")
-            translation_workers = st.slider(
-                t("Concurrent Translators"),
-                min_value=1,
-                max_value=10,
-                value=3,
-                key="translation_workers",
-                help=t("Number of concurrent translation batches sent to the API. Higher is faster but may hit rate limits.")
-            )
-        else:
-            model_size = "small"
-            batch_size = 10
-            translation_workers = 3
-        verbose = st.checkbox(t("Verbose Logs"), value=False, key="verbose")
-
-    with st.expander(t("ℹ️ Usage Notes")):
-        st.markdown("\n".join(f"- {t(note)}" for note in (
-            "Manual source language is used as a hint and may be overridden if Whisper detects a different language.",
-            "If source and target languages match, bilingual output is automatically downgraded to single-language subtitles.",
-            "If source and target languages match, translation is skipped and the Whisper transcript is used directly.",
-        )))
-
-with status_area:
-    result_placeholder = st.empty()
-    progress_bar_placeholder = st.empty()
-    progress_text_placeholder = st.empty()
-    logs_placeholder = st.empty()
-
-
-
-def append_log(message: str):
-    st.session_state.job_logs.append(message)
-    logs_placeholder.code("\n".join(st.session_state.job_logs), language="text")
-
-
-def append_progress(update: dict):
-    percent = max(0.0, min(100.0, float(update.get("percent", 0.0))))
-    stage = str(update.get("stage", "") or "")
-    detail = str(update.get("detail", "") or "")
-    st.session_state.job_progress = percent
-    st.session_state.job_progress_stage = stage
-    st.session_state.job_progress_detail = detail
-    render_progress()
-
-
-def render_progress():
-    stage = st.session_state.job_progress_stage
-    detail = translate_detail(st.session_state.job_progress_detail, st.session_state.ui_language)
-    percent = st.session_state.job_progress
-    if percent <= 0 and not stage and not detail:
+    if video_key == state["_last_vid_key"]:
         return
-
-    progress_bar_placeholder.progress(percent / 100.0)
-    stage_labels = {
-        "start": "Preparing job",
-        "transcribe": "Step 1/4: Transcribing audio",
-        "translate": "Step 2/4: Translating subtitles",
-        "write_srt": "Step 3/4: Writing subtitle file",
-        "render": "Step 4/4: Rendering video",
-        "done": "Completed",
-        "failed": "Failed",
-    }
-    label = t(stage_labels.get(stage, "Processing"))
-    if detail:
-        progress_text_placeholder.caption(f"{label} - {detail}")
-    else:
-        progress_text_placeholder.caption(label)
+    state["_last_vid_key"] = video_key
+    state.detected_orientation = detect_video_orientation(local_path, uploaded_file) if video_key else None
+    if state.detected_orientation and state.detected_orientation != state.ui_orientation:
+        state.ui_orientation = state.detected_orientation
+        apply_orientation_defaults()
 
 
-def human_file_size(size_bytes: int) -> str:
-    units = ["B", "KB", "MB", "GB"]
-    size = float(size_bytes)
-    for unit in units:
-        if size < 1024 or unit == units[-1]:
-            return f"{size:.1f} {unit}" if unit != "B" else f"{int(size)} {unit}"
-        size /= 1024
+# ── Input validation and job request ──────────────────────────────────────
 
-
-def render_result_file(label: str, path_value: str | None, mime: str):
-    if not path_value:
-        return
-
-    file_path = Path(path_value)
-    label = t(label)
-    if not file_path.exists():
-        st.warning(t("{label} file not found: {path}", label=label, path=path_value))
-        return
-
-    file_size = human_file_size(file_path.stat().st_size)
-    st.markdown(f"**{label}**")
-    st.write(t("Name:"), file_path.name)
-    st.write(t("Size:"), file_size)
-    st.code(str(file_path))
-
-    with file_path.open("rb") as file_handle:
-        st.download_button(
-            label=t("Download {label}", label=label),
-            data=file_handle.read(),
-            file_name=file_path.name,
-            mime=mime,
-            key=f"download_{file_path}",
-        )
+def clean_path(value: str) -> str:
+    return value.strip().strip('"').strip("'")
 
 
 def resolve_input_video_path(
@@ -542,7 +247,7 @@ def resolve_input_video_path(
         input_path.write_bytes(uploaded_video.getbuffer())
         return str(input_path), None
 
-    raw_path = local_path_value.strip().strip('"').strip("'")
+    raw_path = clean_path(local_path_value)
     if not raw_path:
         return None, t("Enter a local video path first.")
 
@@ -561,190 +266,471 @@ def resolve_input_video_path(
     return str(resolved_path), None
 
 
-def resolve_output_directory(
-    selected_output_dir_source: str,
-    manual_output_dir: str,
-    selected_output_dir: str,
-) -> tuple[str | None, str | None]:
-    if selected_output_dir_source == "manual":
-        raw_path = manual_output_dir.strip()
-        if not raw_path:
-            return None, t("Enter an output directory first.")
-    else:
-        raw_path = selected_output_dir.strip()
-        if not raw_path:
-            return None, t("Choose an output folder first.")
-
+def resolve_output_directory(raw_value: str) -> tuple[str | None, str | None]:
+    raw_path = raw_value.strip()
+    if not raw_path:
+        return None, t("Enter an output directory first.")
     try:
-        resolved_path = Path(raw_path).expanduser().resolve()
+        return str(Path(raw_path).expanduser().resolve()), None
     except OSError as exc:
         return None, t("Invalid output directory: {error}", error=exc)
 
-    return str(resolved_path), None
 
+def request_job() -> None:
+    """Validate the form, then queue the job for the script run that follows."""
+    state = st.session_state
+    errors = {}
+    input_video, errors["video"] = resolve_input_video_path(
+        state.input_source, state.get("uploaded_video"), state.local_video_path,
+    )
+    output_dir, errors["output"] = resolve_output_directory(state.output_dir)
+    external_srt = None
+    if state.job_mode == "burn_only":
+        external_srt = clean_path(state.external_srt_path)
+        if not external_srt:
+            errors["srt"] = t("Enter the path to your SRT file.")
+        elif not Path(external_srt).exists():
+            errors["srt"] = t("SRT file not found: {path}", path=external_srt)
 
-def render_job_result():
-    result = st.session_state.job_result
-    if not result:
+    errors = {field: message for field, message in errors.items() if message}
+    if errors:
+        state["_form_errors"] = errors
         return
 
-    if result["success"]:
-        result_placeholder.success(t("Completed"))
-        output_video_path = Path(result["output_video"]).resolve() if result["output_video"] else None
-        output_subtitle_path = Path(result["output_srt"]).resolve() if result["output_srt"] else None
+    state.job_logs = []
+    state.job_result = None
+    state.job_progress = 0.0
+    state.job_progress_stage = "start"
+    state.job_progress_detail = ""
+    state.job_progress_mode = state.job_mode
+    state.job_elapsed = None
+    state["_job_request"] = {
+        "input_video": input_video, "output_dir": output_dir, "external_srt": external_srt,
+    }
 
-        st.subheader(t("Outputs"))
-        render_result_file("Video", str(output_video_path) if output_video_path else None, "video/mp4")
-        render_result_file("Subtitle", str(output_subtitle_path) if output_subtitle_path else None, "application/x-subrip")
+
+def browse_output_directory() -> None:
+    """Open the local folder picker and store the chosen folder."""
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+
+        root = tk.Tk()
+        root.withdraw()
+        root.attributes("-topmost", True)
+        selected_dir = filedialog.askdirectory(initialdir=st.session_state.output_dir or None)
+        root.destroy()
+    except Exception:
+        st.session_state["_form_errors"] = {
+            "output": t("The folder picker is unavailable here. Type the path instead."),
+        }
+        return
+    if selected_dir:
+        st.session_state.output_dir = selected_dir
+
+
+def build_job_config(request: dict) -> SubtitleJobConfig:
+    state = st.session_state
+    if state.job_mode == "full":
+        languages = {
+            "source_language": state.source_language, "target_language": state.target_language,
+            "subtitle_mode": state.subtitle_mode, "render_mode": state.render_mode,
+        }
     else:
-        result_placeholder.error(translate_detail(result["error"] or "Job failed", st.session_state.ui_language))
-
-
-if st.session_state.job_logs:
-    logs_placeholder.code("\n".join(st.session_state.job_logs), language="text")
-render_progress()
-
-
-with job_card:
-    start_clicked = st.button(t("Start"), type="primary", key="start_job", width="stretch")
-
-if start_clicked:
-    st.session_state.job_logs = []
-    st.session_state.job_result = None
-    st.session_state.job_progress = 0.0
-    st.session_state.job_progress_stage = ""
-    st.session_state.job_progress_detail = ""
-    logs_placeholder.empty()
-    result_placeholder.empty()
-    progress_bar_placeholder.empty()
-    progress_text_placeholder.empty()
-
-    input_video_path, input_error = resolve_input_video_path(
-        input_source,
-        uploaded_file,
-        local_video_path,
-    )
-    output_dir, output_error = resolve_output_directory(
-        output_dir_source,
-        manual_output_dir,
-        st.session_state.selected_output_dir,
+        # Soft mode would contradict re-burning and produce a confusing output name.
+        languages = {
+            "source_language": "auto", "target_language": "zh",
+            "subtitle_mode": "single", "render_mode": "burned",
+        }
+    return SubtitleJobConfig(
+        **request,
+        **languages,
+        model_size=state.model_size,
+        batch_size=state.batch_size,
+        translation_workers=state.translation_workers,
+        verbose=state.verbose,
+        style=SubtitleStyle(
+            font_name=resolved_font_name(),
+            font_size=state.ui_font_size,
+            margin_v=state.ui_bottom_margin,
+            outline=state.ui_outline_width,
+            primary_colour=hex_to_ass_colour(state.ui_text_color, "&H00FFFFFF"),
+            outline_colour=hex_to_ass_colour(state.ui_outline_color, "&H00000000"),
+        ),
     )
 
-    # Validate SRT for burn-only mode
-    srt_error = None
-    if job_mode == "burn_only":
-        if not external_srt_path.strip():
-            srt_error = t("Enter the path to your SRT file.")
-        elif not Path(external_srt_path.strip()).exists():
-            srt_error = t("SRT file not found: {path}", path=external_srt_path.strip())
 
-    if input_error:
-        result_placeholder.error(input_error)
-    elif output_error:
-        result_placeholder.error(output_error)
-    elif srt_error:
-        result_placeholder.error(srt_error)
+# ── HTML fragments ────────────────────────────────────────────────────────
+
+def page_style() -> str:
+    """Static stylesheet plus the two values CSS cannot know on its own."""
+    scene = base64.b64encode((ASSETS_DIR / "preview-scene.svg").read_bytes()).decode("ascii")
+    css = (ASSETS_DIR / "ui.css").read_text(encoding="utf-8")
+    model = f"Whisper {st.session_state.model_size}" if st.session_state.job_mode == "full" else ""
+    return (
+        f'<style>:root{{--scene:url("data:image/svg+xml;base64,{scene}");'
+        f'--advanced-summary:"{model}"}}\n{css}</style>'
+    )
+
+
+def preview_lines() -> list[str]:
+    state = st.session_state
+    if state.job_mode != "full":
+        return [SAMPLE_LINES["zh"]]
+    target = state.target_language
+    source = state.source_language
+    if source == "auto":
+        source = "zh" if target == "en" else "en"
+    if state.subtitle_mode == "bilingual" and source != target:
+        return [SAMPLE_LINES[source], SAMPLE_LINES[target]]
+    return [SAMPLE_LINES[target]]
+
+
+def preview_html(soft: bool) -> str:
+    state = st.session_state
+    if soft:  # the player decides; show a typical default
+        font, size, margin, outline, fill, stroke = "Noto Sans CJK SC", 18, 20, 1, "#FFFFFF", "#000000"
     else:
-        if output_dir_source == "manual":
-            st.session_state.selected_output_dir = output_dir
-        config = SubtitleJobConfig(
-            input_video=input_video_path,
-            source_language=source_language,
-            target_language=target_language,
-            model_size=model_size,
-            subtitle_mode=subtitle_mode,
-            render_mode=render_mode,
-            output_dir=output_dir,
-            batch_size=batch_size,
-            translation_workers=translation_workers,
-            verbose=verbose,
-            external_srt=external_srt_path.strip() or None,
-            style=SubtitleStyle(
-                font_name=resolved_font_name,
-                font_size=font_size,
-                margin_v=bottom_margin,
-                outline=2,
-                primary_colour=hex_to_ass_colour(text_color, "&H00FFFFFF"),
-                outline_colour=hex_to_ass_colour(outline_color, "&H00000000"),
-            ),
+        font, size, margin = resolved_font_name(), state.ui_font_size, state.ui_bottom_margin
+        outline, fill, stroke = state.ui_outline_width, state.ui_text_color, state.ui_outline_color
+
+    spans = []
+    for line in preview_lines():
+        ratio = FONT_EM_RATIOS.get(font, DEFAULT_EM_RATIO)
+        if font in LATIN_ONLY_FONTS and not line.isascii():
+            ratio = CJK_FALLBACK_EM_RATIO
+        spans.append(f'<span style="--k:{ratio}">{html.escape(line)}</span>')
+
+    css_font = re.sub(r"[^\w .\-]", "", font)  # free text from the custom font field
+    return (
+        f'<div class="vt-screen vt-{state.ui_orientation}"><div class="vt-backdrop"></div><div class="vt-frame">'
+        f'<div class="vt-subs" style="--u:calc(100cqh / {ASS_CANVAS_HEIGHT});--size:{size};--margin:{margin};'
+        f"--outline:{outline};--fill:{fill};--stroke:{stroke};--font:'{css_font}'\">{''.join(spans)}</div></div></div>"
+    )
+
+
+def format_elapsed(seconds: float) -> str:
+    minutes, seconds = divmod(round(seconds), 60)
+    if minutes:
+        return t("Took {minutes} min {seconds} s", minutes=minutes, seconds=seconds)
+    return t("Took {seconds} s", seconds=seconds)
+
+
+def progress_html(running: bool) -> str:
+    """Status line plus one progress segment per pipeline step."""
+    state = st.session_state
+    stage, percent = state.job_progress_stage, state.job_progress
+    detail = translate_detail(state.job_progress_detail, state.ui_language)
+    chapters = CHAPTERS[state.job_progress_mode if stage else state.job_mode]
+    current = next((chapter for chapter in chapters if percent < chapter[3]), chapters[-1])
+
+    if stage == "render":
+        detail = ""  # only repeats the label and the percentage
+
+    shown_percent = f"{percent:.0f}%"
+    if not stage:
+        label, detail, shown_percent = t("Not started"), t("Choose a video, then press Start"), ""
+    elif stage == "done":
+        label = t("Completed")
+        detail = format_elapsed(state.job_elapsed) if state.job_elapsed is not None else detail
+    elif stage == "failed":
+        label, detail, shown_percent = t(current[1] if percent > 0 else "Could not start"), "", ""
+    elif not running:
+        label = t("Stopped")
+    elif stage == "start":
+        label = t("Preparing job")
+        detail = ""
+    else:
+        label = t(current[0])
+
+    segments = []
+    for chapter in chapters:
+        name, _, start, end, width = chapter
+        filled = max(0.0, min(1.0, (percent - start) / (end - start)))
+        status = "done" if filled >= 1 else ""
+        if chapter is current and stage == "failed" and percent > 0:
+            filled, status = 1, "failed"
+        elif chapter is current and running:
+            status = "active"
+        segments.append(
+            f'<div class="vt-chapter {status}" style="flex-grow:{width}">'
+            f'<i style="--f:{filled:.3f}"></i><span>{html.escape(t(name))}</span></div>'
+        )
+    return (
+        f'<div class="vt-deck"><div class="vt-status" role="status"><div><b>{html.escape(label)}</b>'
+        f'<span class="vt-detail">{html.escape(detail)}</span></div><div class="vt-percent">{shown_percent}</div></div>'
+        f'<div class="vt-chapters">{"".join(segments)}</div></div>'
+    )
+
+
+def human_file_size(size_bytes: int) -> str:
+    units = ["B", "KB", "MB", "GB"]
+    size = float(size_bytes)
+    for unit in units:
+        if size < 1024 or unit == units[-1]:
+            return f"{size:.1f} {unit}" if unit != "B" else f"{int(size)} {unit}"
+        size /= 1024
+
+
+# ── Result panel ──────────────────────────────────────────────────────────
+
+def render_result_file(label: str, path_value: str | None, mime: str) -> None:
+    if not path_value:
+        return
+    file_path = Path(path_value).resolve()
+    if not file_path.exists():
+        st.warning(t("{label} file not found: {path}", label=t(label), path=file_path))
+        return
+
+    kind = file_path.suffix.lstrip(".").upper()
+    with st.container(key=f"result_file_{label.lower()}"):
+        st.html(
+            f'<div class="vt-file"><div class="vt-ext vt-{kind.lower()}">{html.escape(kind)}</div><div>'
+            f"<p>{html.escape(file_path.name)}</p>"
+            f"<p>{human_file_size(file_path.stat().st_size)} · {html.escape(str(file_path.parent))}</p></div></div>"
+        )
+        st.download_button(
+            t(f"Download {label.lower()}"),
+            data=file_path.read_bytes,  # read on click, not on every rerun
+            file_name=file_path.name,
+            mime=mime,
+            key=f"download_{file_path}",
         )
 
-        result = run_subtitle_job(config, log_hook=append_log, progress_hook=append_progress)
 
+def render_job_result() -> None:
+    state = st.session_state
+    result = state.job_result
+    if result and result["success"]:
+        st.subheader(t("Output files"), anchor=False)
+        render_result_file("Video", result["output_video"], "video/mp4")
+        render_result_file("Subtitles", result["output_srt"], "application/x-subrip")
+    elif result:
+        error = result["error"] or "Job failed"
+        if re.match(r"Command .* returned non-zero exit status", error, re.DOTALL):
+            error = "FFmpeg could not render the video."
+        st.error(translate_detail(error, state.ui_language))
+        if result["output_srt"] and state.job_progress_mode == "full":
+            st.caption(t("The subtitle file was saved. Check the log, then continue from Burn existing SRT without translating again."))
+    if state.job_logs:
+        with st.expander(t("Log"), expanded=state.verbose, key="job_log"):
+            st.code("\n".join(state.job_logs), language="text")
+
+
+# ── Page ──────────────────────────────────────────────────────────────────
+
+init_state()
+st.set_page_config(page_title=t("Video Translate Tool"), page_icon=str(ASSETS_DIR / "icon.svg"), layout="wide")
+st.html(page_style())
+
+job_request = st.session_state.pop("_job_request", None)
+form_errors = st.session_state.pop("_form_errors", {})
+# Changing any widget reruns the script, which would abort a job in progress.
+running = job_request is not None
+
+
+def choice(label: str, options: dict[str, str], key: str, **kwargs) -> str:
+    kwargs.setdefault("disabled", running)
+    labels = {value: t(text) for value, text in options.items()}
+    return st.segmented_control(
+        t(label), list(options), format_func=labels.get, key=key, required=True, **kwargs,
+    )
+
+
+def field_error(field: str) -> None:
+    if field in form_errors:
+        st.error(form_errors[field])
+
+
+with st.container(key="page_header"):
+    st.title(t("Video Translate Tool"), anchor=False)
+    st.caption(t("Local video translation with single or bilingual subtitle output."))
+    st.segmented_control(
+        "界面语言 / Language",
+        ["zh", "en"],
+        format_func={"zh": "中文", "en": "English"}.get,
+        key="ui_language",
+        on_change=on_interface_language_change,
+        required=True,
+        disabled=running,
+        label_visibility="collapsed",
+    )
+
+# assets/ui.css places these four areas on a grid and reorders them on phones.
+with st.container(key="workspace"):
+    stage_area = st.container(key="stage", gap=None)
+    result_area = st.container(key="result")
+    job_area = st.container(key="job")
+    style_area = st.container(key="style")
+
+# ── Job settings ──────────────────────────────────────────────────────────
+uploaded_file = None
+with job_area:
+    job_mode = choice("Job mode", JOB_MODES, "job_mode", label_visibility="collapsed")
+
+    with st.container(key="video_field", gap="xsmall"):
+        input_source = choice("Input source", INPUT_SOURCES, "input_source", label_visibility="collapsed")
+        if input_source == "upload":
+            keep_alive("local_video_path")
+            uploaded_file = st.file_uploader(
+                t("Video"),
+                type=[ext.lstrip(".") for ext in SUPPORTED_VIDEO_EXTENSIONS],
+                key="uploaded_video",
+                disabled=running,
+            )
+        else:
+            st.text_input(
+                t("Video"), key="local_video_path", placeholder="D:/videos/example.mp4", disabled=running,
+            )
+        field_error("video")
+
+    if job_mode == "burn_only":
+        keep_alive("source_language", "target_language", "subtitle_mode", "render_mode",
+                   "model_size", "batch_size", "translation_workers")
+        with st.container(key="srt_field", gap="xsmall"):
+            st.text_input(
+                t("SRT subtitle file"), key="external_srt_path",
+                placeholder="D:/videos/example_zh.srt", disabled=running,
+            )
+            field_error("srt")
+            st.caption(t("Edit the subtitles in any text editor first, then render here."))
+    else:
+        keep_alive("external_srt_path")
+        with st.container(key="language_field", gap="xsmall"):
+            language_labels = {code: t(config["label"]) for code, config in LANGUAGE_CONFIG.items()}
+            language_labels["auto"] = t("Auto detect")
+            with st.container(key="language_pair"):
+                source_language = st.selectbox(
+                    t("Spoken language"),
+                    ["auto", *LANGUAGE_CONFIG],
+                    format_func=language_labels.get,
+                    key="source_language",
+                    disabled=running,
+                )
+                target_language = st.selectbox(
+                    t("Translate to"),
+                    list(LANGUAGE_CONFIG),
+                    format_func=language_labels.get,
+                    key="target_language",
+                    disabled=running,
+                )
+            if source_language == target_language:
+                st.caption(t("Same language on both sides: translation is skipped and the output is single-language."))
+
+        with st.container(key="output_field", gap="xsmall"):
+            with st.container(key="output_pair"):
+                choice("Subtitles", SUBTITLE_MODES, "subtitle_mode", width="stretch")
+                render_mode = choice("Output", RENDER_MODES, "render_mode", width="stretch")
+            st.caption(t(
+                "A separate track viewers can switch on or off." if render_mode == "soft"
+                else "Drawn into the picture, so every player shows them."
+            ))
+
+    with st.container(key="folder_field", gap="xsmall"):
+        with st.container(key="folder_pair"):
+            st.text_input(t("Save to"), key="output_dir", disabled=running)
+            st.button(t("Browse…"), key="browse_output_directory", on_click=browse_output_directory, disabled=running)
+        field_error("output")
+
+    with st.expander(t("Advanced"), key="advanced"):
+        if job_mode == "full":
+            st.selectbox(
+                t("Whisper model"), ["tiny", "base", "small", "medium", "large"],
+                key="model_size", disabled=running,
+                help=t("Larger models are more accurate and slower."),
+            )
+            with st.container(key="translation_pair"):
+                st.slider(t("Batch size"), 1, 20, key="batch_size", disabled=running)
+                st.slider(
+                    t("Parallel batches"), 1, 10, key="translation_workers", disabled=running,
+                    help=t("Batches sent to the API at the same time. Higher is faster but may hit rate limits."),
+                )
+        st.checkbox(t("Show verbose logs"), key="verbose", disabled=running)
+
+    st.button(
+        t("Processing…" if running else "Start"),
+        type="primary", key="start_job", width="stretch", on_click=request_job, disabled=running,
+    )
+    if running:
+        st.button(t("Stop"), type="tertiary", key="stop_job", width="stretch")
+
+sync_detected_orientation(uploaded_file)
+soft_subtitles = job_mode == "full" and st.session_state.render_mode == "soft"
+style_locked = running or soft_subtitles
+
+# ── Subtitle style ────────────────────────────────────────────────────────
+with style_area:
+    with st.container(key="style_header"):
+        st.subheader(t("Subtitle style"), anchor=False)
+        if soft_subtitles:
+            st.caption(t("Players control how soft subtitles look, so these settings have no effect."))
+        elif st.session_state.detected_orientation:
+            st.caption(t(
+                "Detected a portrait video" if st.session_state.detected_orientation == "portrait"
+                else "Detected a landscape video"
+            ))
+        choice("Video orientation", ORIENTATIONS, "ui_orientation",
+               on_change=apply_orientation_defaults, label_visibility="collapsed")
+
+    choice("Style preset", {name: name for name in STYLE_PRESETS}, "ui_style_preset",
+           on_change=on_style_preset_change, disabled=style_locked, width="stretch", label_visibility="collapsed")
+
+    with st.container(key="style_controls"):
+        font_labels = {label: t(label) for label, _ in FONT_PRESETS}
+        font_preset = st.selectbox(
+            t("Font"), list(font_labels), format_func=font_labels.get, key="ui_font_preset",
+            on_change=mark_style_custom, disabled=style_locked,
+            help=t("Choose a font installed on this computer. FFmpeg substitutes another font when it is missing."),
+        )
+        st.slider(t("Size"), 12, 40, key="ui_font_size", on_change=mark_style_custom, disabled=style_locked)
+        st.slider(t("Bottom margin"), 10, MAX_BOTTOM_MARGIN, key="ui_bottom_margin",
+                  on_change=mark_style_custom, disabled=style_locked)
+        st.color_picker(t("Text"), key="ui_text_color", on_change=mark_style_custom, disabled=style_locked)
+        st.color_picker(t("Outline"), key="ui_outline_color", on_change=mark_style_custom, disabled=style_locked)
+        if font_preset == "Custom":
+            st.text_input(t("Custom font name"), key="custom_font_name", disabled=style_locked)
+        else:
+            keep_alive("custom_font_name")
+
+# ── Preview, progress and results ─────────────────────────────────────────
+with stage_area:
+    st.html(preview_html(soft_subtitles))
+    progress_placeholder = st.empty()
+progress_placeholder.html(progress_html(running))
+
+if not running:
+    with result_area:
+        render_job_result()
+else:
+    with result_area, st.expander(t("Log"), expanded=st.session_state.verbose, key="job_log"):
+        log_placeholder = st.empty()
+
+    def append_log(message: str) -> None:
+        st.session_state.job_logs.append(message)
+        log_placeholder.code("\n".join(st.session_state.job_logs), language="text")
+
+    def append_progress(update: dict) -> None:
+        st.session_state.job_progress = max(0.0, min(100.0, float(update.get("percent", 0.0))))
+        st.session_state.job_progress_stage = str(update.get("stage", "") or "")
+        st.session_state.job_progress_detail = str(update.get("detail", "") or "")
+        progress_placeholder.html(progress_html(running=True))
+
+    started_at = time.monotonic()
+    try:
+        result = run_subtitle_job(build_job_config(job_request), log_hook=append_log, progress_hook=append_progress)
         st.session_state.job_result = {
             "success": result.success,
             "output_video": result.output_video,
             "output_srt": result.output_srt,
             "error": result.error,
         }
-
-render_job_result()
-
-# ── Subtitle style preview (right of the job card) ────────────────────────
-with preview_col:
-    _pv_font_size   = st.session_state.get("ui_font_size",     20)
-    _pv_text_color  = st.session_state.get("ui_text_color",   "#FFFFFF")
-    _pv_outline_col = st.session_state.get("ui_outline_color","#000000")
-    _pv_outline_w   = 2
-    _pv_margin      = st.session_state.get("ui_bottom_margin", 30)
-    _pv_font_lbl    = st.session_state.get("ui_font_preset",  "Noto Sans CJK SC")
-    _pv_font = next(
-        (fn for lbl, fn in FONT_PRESETS if lbl == _pv_font_lbl and fn),
-        "Noto Sans CJK SC",
-    )
-    _pv_s = max(0, _pv_outline_w)
-    if _pv_s > 0:
-        # 8-directional shadows give a proper full stroke outline (matches ASS subtitle rendering)
-        _dirs = [
-            (-_pv_s, -_pv_s), (0, -_pv_s), (_pv_s, -_pv_s),
-            (-_pv_s,  0),                   (_pv_s,  0),
-            (-_pv_s,  _pv_s), (0,  _pv_s), (_pv_s,  _pv_s),
-        ]
-        _shadow_parts = [f"{dx}px {dy}px 0 {_pv_outline_col}" for dx, dy in _dirs]
-        _pv_shadow = ", ".join(_shadow_parts)
-    else:
-        _pv_shadow = "none"
-    _pv_is_portrait = st.session_state.get("ui_orientation", "Landscape (16:9)").startswith("Portrait")
-    _pv_aspect = "9 / 16" if _pv_is_portrait else "16 / 9"
-    _pv_max_w  = "220px"  if _pv_is_portrait else "720px"
-    # margin_v is pixels from the bottom of a 1080p (landscape) or 1920-tall
-    # (portrait) frame; convert accurately to % for preview
-    _ref_h = 1920 if _pv_is_portrait else 1080
-    _pv_pad = max(1, round((_pv_margin / _ref_h) * 100))
-    _pv_px  = _pv_font_size + 4
-    st.markdown(t("#### 🎥 Subtitle Style Preview"))
-    st.markdown(
-        f"""
-<div style="
-  background: linear-gradient(160deg, #0d1117 60%, #1a2236);
-  border-radius: 10px;
-  aspect-ratio: {_pv_aspect};
-  max-width: {_pv_max_w};
-  position: relative;
-  overflow: hidden;
-  margin: 8px 0;
-">
-  <div style="
-    position: absolute;
-    bottom: {_pv_pad}%;
-    left: 0;
-    width: 100%;
-    text-align: center;
-    box-sizing: border-box;
-    padding: 0 5%;
-  ">
-  <span style="
-    color: {_pv_text_color};
-    font-family: '{_pv_font}', 'Noto Sans CJK SC', sans-serif;
-    font-size: {_pv_px}px;
-    text-shadow: {_pv_shadow};
-    line-height: 1.6;
-  ">{t("Sample Subtitle Text")}</span>
-  </div>
-</div>""",
-        unsafe_allow_html=True,
-    )
-    st.caption(
-        t("Font: {font} · Size: {size} · Margin: {margin}px · Preview is approximate.",
-          font=_pv_font, size=_pv_font_size, margin=_pv_margin)
-    )
+    except Exception as exc:  # e.g. a missing API key, raised before the pipeline's own handling
+        st.session_state.job_logs.append(f"Failed: {exc}")
+        st.session_state.job_progress_stage = "failed"
+        st.session_state.job_result = {
+            "success": False, "output_video": None, "output_srt": None, "error": str(exc),
+        }
+    st.session_state.job_elapsed = time.monotonic() - started_at
+    if job_mode == "full" and st.session_state.job_result["output_srt"]:
+        st.session_state.external_srt_path = st.session_state.job_result["output_srt"]
+    st.rerun()  # unlock the form and show the result

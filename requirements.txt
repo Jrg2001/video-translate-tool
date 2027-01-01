@@ -1,4 +1,4 @@
 openai
 faster-whisper
 budoux
-streamlit>=1.55.0
+streamlit>=1.56.0
