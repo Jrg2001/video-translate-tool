@@ -1,6 +1,12 @@
 # video-translate-tool 视频字幕翻译工具
 
+[![tests](https://github.com/Jrg2001/video-translate-tool/actions/workflows/tests.yml/badge.svg)](https://github.com/Jrg2001/video-translate-tool/actions/workflows/tests.yml)
+
 本地运行的视频处理工具，一站式完成 **语音转写 → 字幕翻译 → 生成 SRT → 烧录字幕视频**。
+
+![演示：选择视频和样式，一键处理，在网页里修改字幕并重新生成](docs/images/demo.gif)
+
+<sub>真实运行录制，操作和等待部分有加速。</sub>
 
 - 基于 `faster-whisper` 进行语音识别，自动选择 GPU / CPU
 - 基于 DeepSeek API 并发批量翻译字幕
@@ -70,7 +76,7 @@ Today we're going to talk about subtitles.
 
 页面右上角提供 **中文 / English** 切换，默认显示中文。切换后，界面标签、选项、帮助说明、进度状态和下载按钮会同步更新，并保留当前已输入的设置、上传视频和任务结果。界面语言与视频源语言、字幕目标语言相互独立；切换界面语言不会重新运行任务。
 
-界面要求 Streamlit 1.56.0 或更新版本。已有环境请重新运行 `pip install -r requirements.txt`。底层技术日志、第三方错误和 Streamlit 上传组件内置提示保留原文，便于排查问题。
+`requirements.txt` 固定了经过测试的依赖版本，更新代码后请重新运行 `pip install -r requirements.txt`。底层技术日志、第三方错误和 Streamlit 上传组件内置提示保留原文，便于排查问题。
 
 ## 安装
 
@@ -189,11 +195,12 @@ streamlit run app.py
 - 双击单元格修改文字或时间，双语字幕的译文和原文各占一列。时间可以简写，如 `1:02.5`。
 - 勾选行首的方框可以删除整行，在表格末尾可以新增一行。
 - 改动会立即保存到 SRT 文件（统一保存为 UTF-8）。如果时间有误，会提示是哪一条，改正后才保存。
+- 视频生成过程中也可以继续修改，会自动用新内容重新生成。
 - **撤销全部修改** 会把文件恢复成打开时的内容；关闭或刷新页面后无法再撤销。
 
 ### 停止任务
 
-处理过程中设置会锁定，避免误操作中断任务。点击 **停止** 可以提前结束，不会留下不完整的视频，也不会再发送新的翻译请求。
+处理过程中其他设置会锁定，避免误操作中断任务。点击 **停止** 可以提前结束，不会留下不完整的视频，也不会再发送新的翻译请求。
 
 停止或失败后再次处理同一个视频，会直接使用已经完成的转写和翻译，从中断的地方继续。这些中间结果保存在系统临时目录的 `video_translate_tool_cache` 中，30 天后自动清理；任务全部完成后再次运行会重新翻译。
 
@@ -218,7 +225,7 @@ streamlit run app.py
 
 ### FFmpeg 视频渲染
 
-烧录步骤会自动检测本机 FFmpeg 是否支持 `h264_nvenc`（NVIDIA 硬件编码器）。支持时使用 NVENC 进行 GPU 加速渲染，否则回退到 `libx264`（CPU）。
+烧录前会先用 `h264_nvenc`（NVIDIA 硬件编码器）试编码一帧画面。成功就使用 NVENC 进行 GPU 加速渲染，否则使用 `libx264`（CPU）。
 
 2 分钟视频的典型渲染耗时：
 
@@ -314,6 +321,14 @@ streamlit run app.py
 如需在 Docker 中启用 GPU 加速，请将基础镜像替换为合适的 `nvidia/cuda` 镜像，在宿主机安装 NVIDIA Container Toolkit，并使用 `--gpus all` 运行容器。
 
 这是面向 NVIDIA GPU 服务器环境的计划改进项。
+
+## 运行测试
+
+```bash
+python -m unittest discover -s tests
+```
+
+测试不需要 API Key 和 Whisper 模型；没有安装 FFmpeg 时会跳过真实渲染的部分。每次推送代码后，GitHub Actions 会在 Linux 的 Python 3.10 和 3.12 上自动运行全部测试。
 
 ## 许可证
 

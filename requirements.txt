@@ -1,4 +1,4 @@
-openai
-faster-whisper
-budoux
-streamlit>=1.56.0
+openai==2.30.0
+faster-whisper==1.2.1
+budoux==0.8.1
+streamlit==1.56.0

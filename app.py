@@ -651,16 +651,19 @@ def render_subtitle_table(running: bool) -> None:
         "text": st.column_config.TextColumn(t("Translation" if "source" in table["rows"][0] else "Subtitle text")),
     }
     with st.expander(t("Edit subtitles"), key="subtitle_editor"):
-        # Disabled instead of hidden during a job: an edit can arrive just after the click that started it.
+        # Not disabled during a job: the browser would show the text from before the edits. An edit made
+        # now, or arriving just after the click that started the job, makes the job start over.
         st.data_editor(
             table["rows"], key=table["key"], column_config=columns, num_rows="dynamic", hide_index=True,
             # Narrow windows cut off the last column, and it is the translation that needs editing.
             column_order=[column for column in ("start", "end", "text", "source") if column in table["rows"][0]],
-            placeholder="", disabled=running, on_change=save_subtitle_table,
+            placeholder="", on_change=save_subtitle_table,
         )
         with st.container(key="subtitle_editor_foot"):
             if table["error"]:
                 st.error(t("Not saved.") + " " + translate_detail(table["error"], st.session_state.ui_language))
+            elif running:
+                st.caption(t("Editing now starts the video over with the new subtitles."))
             else:
                 st.caption(t(
                     "Double-click a cell to edit it, tick a row to delete it, or add one at the end. "

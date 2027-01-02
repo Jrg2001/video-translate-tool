@@ -822,17 +822,15 @@ class SubtitlePipeline:
         self._log(f" -> Kept the previous subtitle file as {backup.name}")
 
     def _probe_nvenc_available(self) -> bool:
-        """Return True if the local FFmpeg build includes the h264_nvenc encoder."""
+        """Encode one small picture: FFmpeg lists the encoder even where there is no NVIDIA GPU."""
         try:
             result = subprocess.run(
-                [self.config.ffmpeg_exe, "-hide_banner", "-encoders"],
-                capture_output=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=5,
+                [self.config.ffmpeg_exe, "-v", "error", "-f", "lavfi", "-i", "color=s=256x256:d=0.1",
+                 "-c:v", "h264_nvenc", "-f", "null", "-"],
+                capture_output=True, timeout=15,
             )
-            return "h264_nvenc" in result.stdout
-        except Exception:
+            return result.returncode == 0
+        except (OSError, subprocess.SubprocessError):
             return False
 
     def _canvas_width(self) -> int:
@@ -948,7 +946,7 @@ class SubtitlePipeline:
                 "-b:v", "0",
             ]
         else:
-            self._log(" -> Encoder: libx264 (CPU, NVENC not available)")
+            self._log(" -> Encoder: libx264 (CPU, no usable NVIDIA GPU)")
             encoder_args = [
                 "-c:v", "libx264",
                 "-crf", "18",

@@ -109,6 +109,7 @@ ZH_CN = {
     "Translation": "译文",
     "Subtitle text": "字幕内容",
     "Double-click a cell to edit it, tick a row to delete it, or add one at the end. Changes are saved to {name} right away.": "双击单元格可以修改，勾选行首可以删除，表格末尾可以新增。改动会立即保存到 {name}。",
+    "Editing now starts the video over with the new subtitles.": "现在修改字幕，会用新内容重新生成视频。",
     "Undo all changes": "撤销全部修改",
     "Not saved.": "未保存。",
     # Validation
