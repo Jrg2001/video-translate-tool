@@ -221,7 +221,9 @@ docker compose pull && docker compose up -d
 
 镜像已经打包好，不需要下载源码，也不用安装 Python 和 FFmpeg。启动后访问 `http://<服务器IP>:8501`。结果保存在 `./outputs/`，语音识别模型保存在 Docker 卷中，重启后不用重新下载。
 
-更新到最新版本，或者修改 `.env` 之后，再执行一次最后那行命令。
+- **选择视频**：请用 **上传文件**。程序在容器里运行，看不到服务器上的其他文件夹。较大的视频可以先放进 `./outputs/`，再填写路径 `/root/video_translate_outputs/文件名.mp4`。
+- **更新版本或修改 `.env`**：再执行一次最后那行命令。
+- **查看状态**：`docker compose ps` 显示 `healthy` 表示启动成功，出错时用 `docker compose logs` 查看原因。
 
 <details>
 <summary>不使用 Docker，直接在 Linux 上运行</summary>
