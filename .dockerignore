@@ -2,7 +2,11 @@
 .gitignore
 .env
 .idea
-__pycache__
+**/__pycache__
+.venv
+venv
+.github
+docs/
 *.pyc
 *.pyo
 outputs/

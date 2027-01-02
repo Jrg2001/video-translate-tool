@@ -1,7 +1,7 @@
-version: '3.3'
-
 services:
   video-translate:
+    # 默认使用自动发布的镜像；改了代码想自己打包时，执行 docker compose up -d --build
+    image: ghcr.io/jrg2001/video-translate-tool:latest
     build: .
     ports:
       - "8501:8501"

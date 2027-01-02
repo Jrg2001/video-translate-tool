@@ -203,7 +203,7 @@ notepad .env
 .venv\Scripts\python -m unittest discover -s tests
 ```
 
-每次推送代码后，GitHub Actions 会在 Linux 的 Python 3.10 和 3.12 上自动运行全部测试。
+每次推送代码后，GitHub Actions 会在 Linux 的 Python 3.10 和 3.12 上自动运行全部测试，再打包 Docker 镜像，检查镜像能合成视频、能打开网页。`main` 分支全部通过后，会自动发布 [新的镜像](https://github.com/Jrg2001/video-translate-tool/pkgs/container/video-translate-tool)。
 
 ## 部署到服务器
 
@@ -213,13 +213,15 @@ notepad .env
 **Docker**（只使用 CPU，不支持显卡加速）：
 
 ```bash
-git clone https://github.com/Jrg2001/video-translate-tool.git
-cd video-translate-tool
-cp .env.example .env   # 填写 DEEPSEEK_API_KEY
-docker compose up -d
+mkdir video-translate-tool && cd video-translate-tool
+curl -O https://raw.githubusercontent.com/Jrg2001/video-translate-tool/main/docker-compose.yml
+echo "DEEPSEEK_API_KEY=你的密钥" > .env
+docker compose pull && docker compose up -d
 ```
 
-启动后访问 `http://<服务器IP>:8501`。结果保存在 `./outputs/`，语音识别模型保存在 Docker 卷中，重启后不用重新下载。
+镜像已经打包好，不需要下载源码，也不用安装 Python 和 FFmpeg。启动后访问 `http://<服务器IP>:8501`。结果保存在 `./outputs/`，语音识别模型保存在 Docker 卷中，重启后不用重新下载。
+
+更新到最新版本，或者修改 `.env` 之后，再执行一次最后那行命令。
 
 <details>
 <summary>不使用 Docker，直接在 Linux 上运行</summary>

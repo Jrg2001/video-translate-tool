@@ -7,6 +7,11 @@ on:
 permissions:
   contents: read
 
+# A newer push replaces the run of an older one, so "latest" is always the newest commit.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -29,3 +34,47 @@ jobs:
       # No API key or Whisper model is needed: the tests replace both.
       - name: Run tests
         run: python -m unittest discover -s tests -v
+
+  # Every push builds and checks the Docker image; only main publishes it.
+  image:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/jrg2001/video-translate-tool
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build the image
+        run: |
+          cp .env.example .env
+          docker compose build
+          docker image ls "$IMAGE"
+      - name: Check the image's contents
+        run: |
+          docker run --rm "$IMAGE" test ! -e /app/.env
+          docker run --rm "$IMAGE" sh -c "ffmpeg -version && ls /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"
+          docker run --rm "$IMAGE" python -m unittest discover -s tests -p "test_rendering.py" -v
+      - name: Start it and open the page
+        run: |
+          docker compose up -d --wait --wait-timeout 120
+          curl --fail --silent --show-error --output /dev/null http://localhost:8501/
+          docker compose exec -T video-translate python -c "
+          from streamlit.testing.v1 import AppTest
+          page = AppTest.from_file('/app/app.py', default_timeout=60).run()
+          assert not page.exception, page.exception
+          assert page.button, 'the page is empty'
+          "
+      - name: Show the log if something failed
+        if: failure()
+        run: docker compose logs
+      - name: Publish
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker tag "$IMAGE:latest" "$IMAGE:${GITHUB_SHA::7}"
+          docker push "$IMAGE:${GITHUB_SHA::7}"
+          docker push "$IMAGE:latest"
